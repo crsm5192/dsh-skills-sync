@@ -58,6 +58,24 @@ window.__ModuleLoader__.load({
         opacity: disabled ? 0.5 : 1,
         fontSize: '12px', whiteSpace: 'nowrap',
       }),
+      conflict: {
+        maxWidth: '300px', padding: '8px 10px', borderRadius: '8px',
+        background: 'rgba(220,60,60,0.14)',
+        border: '1px solid rgba(220,60,60,0.45)',
+        color: 'var(--dsw-alias-text-default, inherit)',
+        fontSize: '11px', lineHeight: '1.5', whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+      },
+      conflictList: {
+        margin: '5px 0 0 0', padding: '0 0 0 16px', fontSize: '11px', opacity: 0.9,
+      },
+      panelCol: {
+        display: 'flex', flexDirection: 'column', gap: '6px', padding: '8px', borderRadius: '12px',
+        border: '1px solid var(--dsw-alias-border-default, rgba(128,128,128,0.35))',
+        background: 'var(--dsw-alias-bg-elevated, rgba(30,30,32,0.95))',
+        color: 'var(--dsw-alias-text-default, inherit)',
+        boxShadow: '0 4px 18px rgba(0,0,0,0.22)',
+        backdropFilter: 'blur(8px)',
+      },
       status: {
         maxWidth: '280px', padding: '5px 9px', borderRadius: '8px',
         background: 'var(--dsw-alias-bg-elevated, rgba(30,30,32,0.95))',
@@ -104,6 +122,8 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(null)
       const [message, setMessage] = useState('')
       const [state, setState] = useState(null)
+      // Set when /sync stops on a conflict: { reasons[], unmerged[], markers[] }
+      const [conflict, setConflict] = useState(null)
       const timer = useRef(null)
 
       const refresh = useCallback(async () => {
@@ -121,24 +141,47 @@ window.__ModuleLoader__.load({
         }
       }, [refresh])
 
+      const labels = { sync: '同步', pull: '拉取', push: '推送' }
+
       const run = useCallback(async (action) => {
         if (busy) return
         setBusy(action)
-        setMessage(action === 'pull' ? '拉取中…' : '推送中…')
+        setMessage(`${labels[action]}中…`)
         const data = await api(`/${action}`, { method: 'POST', body: '{}' }).catch((error) => ({
           ok: false, message: error.message,
         }))
         if (data.state) setState(data.state)
 
+        // A conflict is a state the user has to act on, not a transient error.
+        if (data.conflict) {
+          setConflict({
+            reasons: data.reasons ?? [],
+            unmerged: data.unmerged ?? [],
+            markers: data.markers ?? [],
+            step: data.step,
+          })
+          setMessage('')
+          setBusy(null)
+          refresh()
+          return
+        }
+        setConflict(null)
+
         if (data.ok) {
           const parts = []
-          if (action === 'push' && data.committed) parts.push('已提交本地改动')
-          parts.push(action === 'pull' ? '拉取完成' : '推送完成')
+          if (data.committed) parts.push('已提交本地改动')
+          if (data.pushed) parts.push('已推送')
+          if (action === 'sync') {
+            if (!data.committed && !data.pushed) parts.push('已是最新')
+            else parts.push('同步完成')
+          } else {
+            parts.push(action === 'pull' ? '拉取完成' : '推送完成')
+          }
           if (data.state) parts.push(`↑${data.state.ahead ?? 0} ↓${data.state.behind ?? 0}`)
           setMessage(parts.join(' · '))
         } else {
           const detail = (data.stderr || data.message || data.reason || '').split('\n')[0] || '未知错误'
-          setMessage(`${action === 'pull' ? '拉取' : '推送'}失败（${data.step || 'git'}）：${detail}`)
+          setMessage(`${labels[action]}失败（${data.step || 'git'}）：${detail}`)
         }
 
         setBusy(null)
@@ -147,8 +190,36 @@ window.__ModuleLoader__.load({
         timer.current = setTimeout(() => setMessage(''), 8000)
       }, [busy, refresh])
 
+      const resolve = useCallback(async (action) => {
+        if (busy) return
+        setBusy(action)
+        const data = await api('/resolve', { method: 'POST', body: JSON.stringify({ action }) }).catch((error) => ({
+          ok: false, message: error.message,
+        }))
+        if (data.state) setState(data.state)
+        if (data.ok) {
+          setConflict(null)
+          setMessage(action === 'abort' ? '已放弃本地改动，恢复到远端版本' : '已解决冲突并继续')
+        } else if (data.conflict) {
+          setConflict({
+            reasons: data.reasons ?? [],
+            unmerged: data.unmerged ?? [],
+            markers: data.markers ?? [],
+            step: data.step,
+          })
+        } else {
+          setMessage(`操作失败：${(data.stderr || data.message || data.reason || '未知错误').split('\n')[0]}`)
+        }
+        setBusy(null)
+        refresh()
+        if (timer.current) clearTimeout(timer.current)
+        timer.current = setTimeout(() => setMessage(''), 8000)
+      }, [busy, refresh])
+
       let dotColor = '#3fb950'
-      if (state) {
+      if (conflict) dotColor = '#f85149'
+      else if (busy) dotColor = '#58a6ff'
+      else if (state) {
         if (state.dirtyCount > 0) dotColor = '#d29922'
         else if (state.ahead > 0) dotColor = '#58a6ff'
         else if (state.behind > 0) dotColor = '#a371f7'
@@ -174,17 +245,47 @@ window.__ModuleLoader__.load({
         syncStatus.push(`自动：下次 ${nextIn}`)
       }
 
+      const conflictFiles = conflict
+        ? [...new Set([...(conflict.unmerged ?? []), ...(conflict.markers ?? [])])]
+        : []
+
       return h('div', { style: S.wrap },
         message ? h('div', { style: S.status }, message) : null,
-        open ? h('div', { style: S.panel },
-          h('button', {
-            type: 'button', style: S.btn(busy !== null, false), disabled: busy !== null,
-            onClick: () => run('pull'), title: '从远程仓库拉取最新技能',
-          }, busy === 'pull' ? '拉取中…' : '拉取'),
+        conflict ? h('div', { style: S.conflict },
+          h('div', { style: { fontWeight: 600, marginBottom: '3px' } }, '⚠ 同步遇到冲突，已停止'),
+          h('div', null, '没有提交，也没有推送，远端仓库未受影响。'),
+          conflictFiles.length > 0
+            ? h('ul', { style: S.conflictList }, conflictFiles.map((file) =>
+                h('li', { key: file }, file)))
+            : null,
+          h('div', { style: { opacity: 0.75, marginTop: '5px' } },
+            '请修改这些文件去掉冲突标记，再点「继续」；或点「放弃本地改动」回到远端版本。'),
+          h('div', { style: { display: 'flex', gap: '6px', marginTop: '7px' } },
+            h('button', {
+              type: 'button', style: S.btn(busy !== null, true), disabled: busy !== null,
+              onClick: () => resolve('continue'), title: '冲突标记已清理，继续完成 rebase',
+            }, busy === 'continue' ? '处理中…' : '继续'),
+            h('button', {
+              type: 'button', style: S.btn(busy !== null, false), disabled: busy !== null,
+              onClick: () => resolve('abort'), title: '丢弃本地改动，恢复到远端版本',
+            }, busy === 'abort' ? '处理中…' : '放弃本地改动'),
+          ),
+        ) : null,
+        open ? h('div', { style: S.panelCol },
           h('button', {
             type: 'button', style: S.btn(busy !== null, true), disabled: busy !== null,
-            onClick: () => run('push'), title: '提交并推送本地改动',
-          }, busy === 'push' ? '推送中…' : '推送'),
+            onClick: () => run('sync'), title: '拉取 → 提交 → 推送，一步完成',
+          }, busy === 'sync' ? '同步中…' : '一键同步'),
+          h('div', { style: { display: 'flex', gap: '6px' } },
+            h('button', {
+              type: 'button', style: S.btn(busy !== null, false), disabled: busy !== null,
+              onClick: () => run('pull'), title: '只从远程仓库拉取最新技能',
+            }, busy === 'pull' ? '拉取中…' : '只拉取'),
+            h('button', {
+              type: 'button', style: S.btn(busy !== null, false), disabled: busy !== null,
+              onClick: () => run('push'), title: '只提交并推送本地改动',
+            }, busy === 'push' ? '推送中…' : '只推送'),
+          ),
         ) : null,
         h('div', {
           style: S.pill, role: 'button', tabIndex: 0,

@@ -191,6 +191,85 @@ async function readState(repoPath, branch) {
   }
 }
 
+/**
+ * Detect a git operation that is still in progress or a working tree that must
+ * not be committed.
+ *
+ * `git pull --rebase --autostash` has a dangerous failure mode: when the stash
+ * is re-applied on top of the rebased branch and conflicts, git exits 0 while
+ * writing conflict markers into the working tree. A naive "add -A && commit &&
+ * push" then commits `<<<<<<< Updated upstream` to the remote. Every caller
+ * that is about to commit must run this first and abort on any finding.
+ *
+ * Returns `{ blocked, reasons[], unmerged[], rebaseInProgress, stashEntries }`.
+ */
+async function inspectHazards(repoPath) {
+  const reasons = []
+  const unmergedFiles = await git(repoPath, ['diff', '--name-only', '--diff-filter=U'])
+  const unmerged = unmergedFiles.ok
+    ? unmergedFiles.stdout.split('\n').map((line) => line.trim()).filter(Boolean)
+    : []
+
+  const rebaseMerge = await git(repoPath, ['rev-parse', '--git-path', 'rebase-merge'])
+  const rebaseApply = await git(repoPath, ['rev-parse', '--git-path', 'rebase-apply'])
+  // `--git-path` answers with a repository-relative path, so it must be
+  // resolved against the repository and not against the Host's cwd.
+  const rebaseInProgress =
+    (await hasPath(repoPath, rebaseMerge)) || (await hasPath(repoPath, rebaseApply))
+
+  const stashList = await git(repoPath, ['stash', 'list', '--format=%gd %gs'])
+  const stashEntries = stashList.ok
+    ? stashList.stdout.split('\n').map((line) => line.trim()).filter(Boolean)
+    : []
+
+  if (rebaseInProgress) {
+    reasons.push('仓库停留在未完成的 rebase 中，必须先解决或中止（git rebase --abort）')
+  }
+  if (unmerged.length > 0) {
+    reasons.push(`存在未合并的冲突文件 ${unmerged.length} 个：${unmerged.slice(0, 5).join(', ')}`)
+  }
+  if (stashEntries.some((entry) => /autostash/i.test(entry))) {
+    reasons.push('存在未成功回填的 autostash（stash@{0}: autostash），工作区可能含冲突标记')
+  }
+
+  // Last line of defence: refuse to commit anything that already contains
+  // conflict markers, however they got there.
+  const markers = await findConflictMarkers(repoPath)
+  if (markers.length > 0) {
+    reasons.push(`文件含冲突标记（<<<<<<< / >>>>>>>）${markers.length} 个：${markers.slice(0, 5).join(', ')}`)
+  }
+
+  return { blocked: reasons.length > 0, reasons, unmerged, rebaseInProgress, stashEntries, markers }
+}
+
+/** Resolve a `git rev-parse --git-path` result and test whether it exists. */
+async function hasPath(repoPath, result) {
+  if (!result.ok || !result.stdout) return false
+  try {
+    await fs.access(path.resolve(repoPath, result.stdout))
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** `YYYY-MM-DD HH:mm:ss` in local time, for commit messages. */
+function formatLocalStamp(date) {
+  const pad = (value) => String(value).padStart(2, '0')
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ` +
+    `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+  )
+}
+
+/** Files in the working tree that contain unresolved conflict markers. */
+async function findConflictMarkers(repoPath) {
+  // `git grep` exits 1 when nothing matches, which is the healthy case.
+  const found = await git(repoPath, ['grep', '-l', '-I', '-E', '^(<<<<<<< |>>>>>>> )', '--', '.'])
+  if (!found.ok || !found.stdout) return []
+  return found.stdout.split('\n').map((line) => line.trim()).filter(Boolean)
+}
+
 function json(res, statusCode, payload) {
   const body = JSON.stringify(payload)
   res.writeHead(statusCode, {
@@ -403,8 +482,69 @@ export function apply(ctx, rawConfig) {
   let nextSyncTime = Date.now() + (cfg.syncInterval * 1000)
   let syncTaskId = null
 
+  /**
+   * Serialise every git-mutating operation (auto sync, pull, push, one-click
+   * sync). Without this the timer can fire while the user presses the button,
+   * and both sides then race for `.git/index.lock` — one of them dies with
+   * "Unable to create ... index.lock" at a random point.
+   */
+  let gitChain = Promise.resolve()
+  let gitBusy = null
+  let gitWaiting = 0
+
+  /**
+   * Run `task` while holding the single git mutex.
+   *
+   * Callers queue rather than fail: the startup sync fires without being
+   * awaited, so a reject-style lock would turn the user's very first click into
+   * a spurious "another operation is running" error. Serialising instead means
+   * the click simply waits for the startup pass to finish.
+   *
+   * A timeout still exists so a wedged git process cannot block the button
+   * forever.
+   */
+  async function withGitLock(label, task, { timeoutMs = 120000 } = {}) {
+    gitWaiting += 1
+    const queued = gitChain.then(async () => {
+      gitBusy = label
+      try {
+        return await task()
+      } finally {
+        gitBusy = null
+      }
+    })
+    // Keep the chain alive even when a task rejects, otherwise one failure
+    // would poison every later acquisition.
+    gitChain = queued.then(() => {}, () => {})
+    let timer
+    try {
+      const guard = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('lock-timeout')), timeoutMs)
+        timer.unref?.()
+      })
+      return await Promise.race([queued, guard])
+    } catch (error) {
+      if (error instanceof Error && error.message === 'lock-timeout') {
+        return { ok: false, busy: true, reason: `另一个 git 操作（${gitBusy ?? '未知'}）等待超时，请稍后重试` }
+      }
+      throw error
+    } finally {
+      clearTimeout(timer)
+      gitWaiting -= 1
+    }
+  }
+
+  /** Current lock state, for the UI. */
+  function gitLockState() {
+    return { busy: gitBusy !== null, holder: gitBusy, waiting: gitWaiting }
+  }
+
   /** Perform a single sync cycle: fetch + pull if needed */
   async function performSync(reason = 'auto') {
+    return withGitLock('auto-sync', () => performSyncInner(reason));
+  }
+
+  async function performSyncInner(reason = 'auto') {
     try {
       // Everything that can throw belongs inside the try, including the helper
       // lookup: this function is called without await, so a synchronous throw
@@ -469,12 +609,33 @@ export function apply(ctx, rawConfig) {
         if (diff.ok && diff.stdout) {
           const [behind] = diff.stdout.split(/\s+/).map(Number.parseInt)
 
-          // Only pull if there are behind commits (remote has new changes)
+          // Only pull if there are behind commits (remote has new changes).
+          // Never use --autostash here: a stash-pop conflict makes git exit 0
+          // while writing conflict markers into the tree, which a later
+          // add -A && commit would happily publish.
           if (behind > 0) {
-            const pull = await runGit(path, ['pull', '--rebase', '--autostash'])
-            if (!pull.ok) {
-              ctx.logger.warn(`skills-sync: pull failed: ${pull.stderr}`)
-              return { ok: false, reason: 'pull', ...pull }
+            const dirty = await runGit(path, ['status', '--porcelain'])
+            const hasLocal = dirty.ok && dirty.stdout.trim().length > 0
+            if (hasLocal) {
+              const stash = await runGit(path, ['stash', 'push', '-u', '-m', 'skills-sync: auto autostash'])
+              if (!stash.ok) {
+                ctx.logger.warn(`skills-sync: stash failed: ${stash.stderr}`)
+                return { ok: false, reason: 'stash', ...stash }
+              }
+            }
+            const rebase = await runGit(path, ['rebase', `origin/${cfg.branch}`])
+            if (!rebase.ok) {
+              const hazards = await inspectHazards(path)
+              ctx.logger.warn(`skills-sync: rebase failed: ${rebase.stderr}`)
+              return { ok: false, reason: 'rebase', conflict: hazards.blocked, ...rebase }
+            }
+            if (hasLocal) {
+              const pop = await runGit(path, ['stash', 'pop'])
+              if (!pop.ok) {
+                const hazards = await inspectHazards(path)
+                ctx.logger.warn(`skills-sync: stash pop conflict: ${hazards.reasons.join('; ')}`)
+                return { ok: false, reason: 'stash-pop', conflict: true, reasons: hazards.reasons }
+              }
             }
           }
         }
@@ -796,6 +957,7 @@ export function apply(ctx, rawConfig) {
         return
       }
       await readBody(req)
+      return withGitLock('pull', async () => {
       const path = repoPath()
       const token = await readToken()
 
@@ -862,7 +1024,24 @@ export function apply(ctx, rawConfig) {
       }
 
       const pull = await runGit(path, ['pull', '--rebase', '--autostash'])
+      if (!pull.ok) {
+        const hazards = await inspectHazards(path)
+        if (hazards.blocked) {
+          json(res, 409, {
+            ok: false,
+            step: 'pull',
+            blocked: true,
+            conflict: true,
+            reasons: hazards.reasons,
+            unmerged: hazards.unmerged,
+            ...pull,
+            state: await readState(path, cfg.branch),
+          })
+          return
+        }
+      }
       json(res, pull.ok ? 200 : 500, { ok: pull.ok, step: 'pull', ...pull, state: await readState(path, cfg.branch) })
+      })
     },
   }))
 
@@ -876,6 +1055,7 @@ export function apply(ctx, rawConfig) {
         return
       }
       await readBody(req)
+      return withGitLock('push', async () => {
       const path = repoPath()
       const token = await readToken()
 
@@ -896,6 +1076,22 @@ export function apply(ctx, rawConfig) {
         return
       }
 
+      // Committing a half-resolved rebase would publish conflict markers.
+      const hazards = await inspectHazards(path)
+      if (hazards.blocked) {
+        json(res, 409, {
+          ok: false,
+          step: 'guard',
+          blocked: true,
+          conflict: true,
+          reasons: hazards.reasons,
+          unmerged: hazards.unmerged,
+          markers: hazards.markers,
+          state: await readState(path, cfg.branch),
+        })
+        return
+      }
+
       const add = await runGit(path, ['add', '-A'])
       if (!add.ok) {
         json(res, 500, { ok: false, step: 'add', ...add, state: await readState(path, cfg.branch) })
@@ -906,7 +1102,7 @@ export function apply(ctx, rawConfig) {
       const dirty = status.ok ? status.stdout.trim() : ''
       let committed = false
       if (dirty.length > 0) {
-        const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19)
+        const stamp = formatLocalStamp(new Date())
         const commit = await runGit(path, ['commit', '-m', `chore: sync skills ${stamp}`])
         if (!commit.ok) {
           json(res, 500, { ok: false, step: 'commit', ...commit, state: await readState(path, cfg.branch) })
@@ -928,6 +1124,307 @@ export function apply(ctx, rawConfig) {
         ...push,
         state: await readState(path, cfg.branch),
       })
+      })
+    },
+  }))
+
+  // ── one-click sync: pull, then commit, then push ─────────────────────────
+  //
+  // This is the "no dialog" button: it runs the whole cycle in one request and
+  // reports a single verdict. The pipeline aborts at the first hazard instead
+  // of pushing through it — see inspectHazards() for why that matters.
+
+  disposers.push(ctx.webServer.register({
+    kind: 'exact',
+    path: `${base}/sync`,
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST' })
+        res.end()
+        return
+      }
+      const body = await readBody(req)
+
+      const result = await withGitLock('sync', async () => {
+        const path = repoPath()
+        const token = await readToken()
+        const steps = []
+
+        if (!cfg.remoteUrl) {
+          try {
+            await fs.mkdir(path, { recursive: true })
+          } catch {
+            /* ignore */
+          }
+          return { status: 400, payload: { ok: false, step: 'config', reason: '尚未配置远程仓库地址' } }
+        }
+
+        const ensured = await ensureRepo(path, cfg, token)
+        steps.push({ step: 'ensure', ok: ensured.ok })
+        if (!ensured.ok) {
+          return { status: 500, payload: { ok: false, step: 'bootstrap', steps: ensured.steps } }
+        }
+
+        // A repository left mid-rebase by an earlier crash blocks everything.
+        const before = await inspectHazards(path)
+        if (before.rebaseInProgress || before.unmerged.length > 0) {
+          return {
+            status: 409,
+            payload: {
+              ok: false,
+              step: 'preflight',
+              blocked: true,
+              conflict: true,
+              reasons: before.reasons,
+              unmerged: before.unmerged,
+              rebaseInProgress: before.rebaseInProgress,
+            },
+          }
+        }
+
+        const fetch = await runGit(path, ['fetch', '--all', '--prune'])
+        steps.push({ step: 'fetch', ok: fetch.ok })
+        if (!fetch.ok) {
+          return { status: 500, payload: { ok: false, step: 'fetch', ...fetch } }
+        }
+
+        // Pull with an explicit stash instead of --autostash: a stash-pop
+        // conflict must be visible as its own step, not hidden inside a pull
+        // that still exits 0.
+        const status = await runGit(path, ['status', '--porcelain'])
+        const dirtyBefore = status.ok ? status.stdout.trim() : ''
+        let stashed = false
+        if (dirtyBefore.length > 0) {
+          const stash = await runGit(path, ['stash', 'push', '-u', '-m', 'skills-sync: pre-pull autostash'])
+          steps.push({ step: 'stash', ok: stash.ok })
+          if (!stash.ok) {
+            return { status: 500, payload: { ok: false, step: 'stash', ...stash } }
+          }
+          stashed = true
+        }
+
+        const upstream = await runGit(path, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])
+        if (!upstream.ok || !upstream.stdout) {
+          const remoteRef = await runGit(path, ['rev-parse', '--verify', '--quiet', `origin/${cfg.branch}`])
+          if (remoteRef.ok) {
+            await runGit(path, ['branch', '--set-upstream-to', `origin/${cfg.branch}`, cfg.branch])
+          }
+        }
+
+        const rebase = await runGit(path, ['rebase', `origin/${cfg.branch}`])
+        steps.push({ step: 'rebase', ok: rebase.ok })
+        if (!rebase.ok) {
+          const hazards = await inspectHazards(path)
+          return {
+            status: 409,
+            payload: {
+              ok: false,
+              step: 'rebase',
+              blocked: true,
+              conflict: true,
+              reasons: hazards.reasons,
+              unmerged: hazards.unmerged,
+              rebaseInProgress: hazards.rebaseInProgress,
+              ...rebase,
+            },
+          }
+        }
+
+        if (stashed) {
+          const pop = await runGit(path, ['stash', 'pop'])
+          steps.push({ step: 'stash-pop', ok: pop.ok })
+          if (!pop.ok) {
+            const hazards = await inspectHazards(path)
+            return {
+              status: 409,
+              payload: {
+                ok: false,
+                step: 'stash-pop',
+                blocked: true,
+                conflict: true,
+                reasons: hazards.reasons.length > 0 ? hazards.reasons : ['本地改动与远端改动冲突，stash 回填失败'],
+                unmerged: hazards.unmerged,
+                markers: hazards.markers,
+                ...pop,
+              },
+            }
+          }
+        }
+
+        // Everything that follows commits, so re-check the hazards now.
+        const hazards = await inspectHazards(path)
+        if (hazards.blocked) {
+          return {
+            status: 409,
+            payload: {
+              ok: false,
+              step: 'guard',
+              blocked: true,
+              conflict: true,
+              reasons: hazards.reasons,
+              unmerged: hazards.unmerged,
+              markers: hazards.markers,
+            },
+          }
+        }
+
+        const add = await runGit(path, ['add', '-A'])
+        steps.push({ step: 'add', ok: add.ok })
+        if (!add.ok) {
+          return { status: 500, payload: { ok: false, step: 'add', ...add } }
+        }
+
+        const staged = await runGit(path, ['diff', '--cached', '--quiet'])
+        let committed = false
+        if (!staged.ok) {
+          const stamp = formatLocalStamp(new Date())
+          const commit = await runGit(path, ['commit', '-m', `chore: sync skills ${stamp}`])
+          steps.push({ step: 'commit', ok: commit.ok })
+          if (!commit.ok) {
+            return { status: 500, payload: { ok: false, step: 'commit', ...commit } }
+          }
+          committed = true
+        }
+
+        const ahead = await runGit(path, ['rev-list', '--count', `origin/${cfg.branch}..HEAD`])
+        const aheadCount = ahead.ok ? Number.parseInt(ahead.stdout, 10) || 0 : 0
+
+        let pushed = false
+        if (aheadCount > 0) {
+          const target = token
+            ? authedRemote(cfg.remoteUrl, token, cfg.username)
+            : 'origin'
+          const push = await runGit(path, ['push', target, `HEAD:${cfg.branch}`])
+          steps.push({ step: 'push', ok: push.ok })
+          if (!push.ok) {
+            return { status: 500, payload: { ok: false, step: 'push', committed, ...push } }
+          }
+          pushed = true
+        } else {
+          steps.push({ step: 'push', ok: true, skipped: '没有待推送的提交' })
+        }
+
+        lastSyncTime = Date.now()
+        nextSyncTime = Date.now() + (cfg.syncInterval * 1000)
+        return {
+          status: 200,
+          payload: {
+            ok: true,
+            step: 'done',
+            committed,
+            pushed,
+            pulled: stashed || aheadCount === 0,
+            steps,
+            state: await readState(path, cfg.branch),
+          },
+        }
+      })
+
+      if (result.busy) {
+        json(res, 429, {
+          ok: false,
+          busy: true,
+          reason: result.reason,
+          state: await readState(repoPath(), cfg.branch),
+        })
+        return
+      }
+
+      json(res, result.status ?? 500, {
+        ...result.payload,
+        state: result.payload?.state ?? (await readState(repoPath(), cfg.branch)),
+      })
+    },
+  }))
+
+  // ── conflict recovery ────────────────────────────────────────────────────
+  //
+  // When the one-click sync stops on a conflict, the user needs a way out that
+  // does not require a terminal. `action: 'abort'` throws away the local side
+  // and returns to the remote state; `action: 'continue'` accepts the files the
+  // user (or the agent) already fixed and finishes the rebase.
+
+  disposers.push(ctx.webServer.register({
+    kind: 'exact',
+    path: `${base}/resolve`,
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST' })
+        res.end()
+        return
+      }
+      const body = await readBody(req)
+      const action = body.action === 'continue' ? 'continue' : 'abort'
+
+      const result = await withGitLock('resolve', async () => {
+        const path = repoPath()
+        const steps = []
+        const hazards = await inspectHazards(path)
+
+        if (action === 'abort') {
+          if (hazards.rebaseInProgress) {
+            const abort = await runGit(path, ['rebase', '--abort'])
+            steps.push({ step: 'rebase-abort', ok: abort.ok })
+            if (!abort.ok) return { status: 500, payload: { ok: false, step: 'rebase-abort', ...abort } }
+          }
+          // Drop an autostash that was never applied back, so the next sync
+          // does not trip over it again. Do this before the reset: once the
+          // tree is clean the stash entry is the only thing still holding the
+          // local edits we are deliberately discarding.
+          const autostash = hazards.stashEntries.filter((entry) => /autostash/i.test(entry))
+          if (autostash.length > 0) {
+            const drop = await runGit(path, ['stash', 'drop'])
+            steps.push({ step: 'stash-drop', ok: drop.ok })
+          }
+          // `checkout -- .` refuses to run while the index holds unmerged
+          // entries ("error: path ... is unmerged"), so a stash-pop conflict
+          // would survive the abort. Reset is the only thing that clears them.
+          const reset = await runGit(path, ['reset', '--hard', 'HEAD'])
+          steps.push({ step: 'reset', ok: reset.ok })
+          if (!reset.ok) return { status: 500, payload: { ok: false, step: 'reset', ...reset } }
+          const clean = await runGit(path, ['clean', '-fd'])
+          steps.push({ step: 'clean', ok: clean.ok })
+          return {
+            status: 200,
+            payload: { ok: true, action, steps, state: await readState(path, cfg.branch) },
+          }
+        }
+
+        // continue: the conflict markers must be gone and the index staged.
+        const remaining = await findConflictMarkers(path)
+        if (remaining.length > 0) {
+          return {
+            status: 409,
+            payload: {
+              ok: false,
+              action,
+              blocked: true,
+              conflict: true,
+              reasons: [`仍有文件含冲突标记：${remaining.slice(0, 5).join(', ')}`],
+              markers: remaining,
+            },
+          }
+        }
+        const add = await runGit(path, ['add', '-A'])
+        steps.push({ step: 'add', ok: add.ok })
+        if (!add.ok) return { status: 500, payload: { ok: false, step: 'add', ...add } }
+
+        const cont = await runGit(path, ['rebase', '--continue'], { GIT_EDITOR: 'true' })
+        steps.push({ step: 'rebase-continue', ok: cont.ok })
+        if (!cont.ok) {
+          return { status: 409, payload: { ok: false, action, blocked: true, conflict: true, steps, ...cont } }
+        }
+        return {
+          status: 200,
+          payload: { ok: true, action, steps, state: await readState(path, cfg.branch) },
+        }
+      })
+
+      if (result.busy) {
+        json(res, 429, { ok: false, busy: true, reason: result.reason })
+        return
+      }
+      json(res, result.status, result.payload)
     },
   }))
 
