@@ -160,7 +160,15 @@ window.__ModuleLoader__.load({
         `未提交：${state.dirtyCount}`,
         `↑${state.ahead} ↓${state.behind}`,
       ] : ['技能同步']
-      
+
+      if (state?.proxy) {
+        syncStatus.push(
+          state.proxy.disabled
+            ? '代理：不使用（直连）'
+            : `代理：${state.proxy.effective || '未启用'}${state.proxy.source ? `（${state.proxy.source}）` : ''}`,
+        )
+      }
+
       if (state?.autoSyncEnabled) {
         const nextIn = state.nextSyncIn !== null ? `${state.nextSyncIn}s` : '-'
         syncStatus.push(`自动：下次 ${nextIn}`)
@@ -203,6 +211,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(null)
       const [message, setMessage] = useState(null)
       const [update, setUpdate] = useState(null)
+      const [proxyTest, setProxyTest] = useState(null)
 
       const load = useCallback(async () => {
         const data = await api('/config').catch(() => undefined)
@@ -220,6 +229,8 @@ window.__ModuleLoader__.load({
             discipline: data.config.discipline !== false,
             autoSync: data.config.autoSync !== false,
             syncInterval: data.config.syncInterval || 300,
+            proxyMode: data.config.proxyMode || 'auto',
+            proxyUrl: data.config.proxyUrl || '',
           })
         } else {
           setMessage({ kind: 'error', text: '无法读取当前配置' })
@@ -316,6 +327,16 @@ window.__ModuleLoader__.load({
             : (data.reason || '未知原因')
           setMessage({ kind: 'error', text: `初始化失败：${detail}` })
         }
+        setBusy(null)
+      }
+
+      const testProxy = async () => {
+        setBusy('proxy')
+        setProxyTest(null)
+        const payload = { mode: form.proxyMode, url: form.proxyUrl }
+        const data = await api('/proxy/test', { method: 'POST', body: JSON.stringify(payload) })
+          .catch((error) => ({ ok: false, reason: error.message }))
+        setProxyTest(data)
         setBusy(null)
       }
 
@@ -433,7 +454,67 @@ window.__ModuleLoader__.load({
           }, '⚠️ 尚未配置访问令牌，自动同步可能无法拉取私有仓库。请先在上方配置 token。') : null,
         ),
 
-        // ── plugin self-update section ─────────────────────────────────
+        // ── network proxy section ──────────────────────────────────────
+        h('div', { style: { marginTop: '24px', borderTop: '1px solid var(--dsw-alias-border-default, rgba(128,128,128,0.2))', paddingTop: '18px' } },
+          h('div', { style: { ...S.title, fontSize: '14px', marginBottom: '8px' } }, '网络代理'),
+          h('div', { style: S.desc },
+            'git 拉取/推送和仓库 API 请求都会走这里的代理。' +
+            '访问 GitHub 需要代理时，选「自定义」并填写本机代理地址（例如 http://127.0.0.1:7890）。'),
+
+          h('div', { style: { ...S.field, marginTop: '14px' } },
+            h('label', { style: S.label }, '代理模式'),
+            h('select', {
+              style: S.input,
+              value: form.proxyMode,
+              onChange: set('proxyMode'),
+            },
+              h('option', { value: 'auto' }, '自动（优先环境变量，其次探测本机常见端口）'),
+              h('option', { value: 'custom' }, '自定义代理地址'),
+              h('option', { value: 'inherit' }, '跟随系统（交给 git 自身配置）'),
+              h('option', { value: 'off' }, '不使用代理（强制直连）'),
+            ),
+          ),
+
+          form.proxyMode === 'custom' ? h('div', { style: S.field },
+            h('label', { style: S.label }, '代理地址'),
+            h('input', {
+              style: S.input,
+              value: form.proxyUrl,
+              onChange: set('proxyUrl'),
+              placeholder: 'http://127.0.0.1:7890 或 127.0.0.1:7890 或 7890',
+            }),
+            h('div', { style: S.hint },
+              '支持 http / https 代理（含用户名密码）。socks5 只能用于 git，插件内置的 API 请求需要 http 代理。'),
+          ) : null,
+
+          h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', marginTop: '12px' } },
+            h('button', {
+              style: S.button,
+              disabled: busy === 'proxy',
+              onClick: testProxy,
+            }, busy === 'proxy' ? '测试中…' : '测试代理'),
+            proxyTest
+              ? h('span', {
+                  style: {
+                    fontSize: '12px',
+                    color: proxyTest.ok
+                      ? 'var(--dsw-alias-text-success, #2e7d32)'
+                      : 'var(--dsw-alias-text-danger, #c62828)',
+                  },
+                },
+                  proxyTest.ok
+                    ? `${proxyTest.mode === 'off' ? '直连可用' : '可用'}`
+                      + `${proxyTest.latencyMs !== undefined ? `（${proxyTest.latencyMs}ms）` : ''}`
+                      + `${proxyTest.proxy ? ` · ${proxyTest.proxy}` : ''}`
+                      + `${proxyTest.note ? ` · ${proxyTest.note}` : ''}`
+                    : `不可用：${proxyTest.reason || '未知原因'}`)
+              : null,
+          ),
+
+          h('div', { style: S.hint },
+            '修改后点下方「保存配置」生效，无需重启。同步日志会记录每次实际使用的代理。'),
+        ),
+
         h('div', { style: { marginTop: '24px', borderTop: '1px solid var(--dsw-alias-border-default, rgba(128,128,128,0.2))', paddingTop: '18px' } },
           h('div', { style: { ...S.title, fontSize: '14px', marginBottom: '8px' } }, '插件更新'),
           h('div', { style: S.desc },

@@ -4,7 +4,7 @@ DeepSeek Harness 技能同步插件：把自建技能归档到一个 git 仓库�
 
 提供三件东西：
 
-- **设置页面**：在 DSH 设置里配置仓库、token、私有/公开与存档目录。
+- **设置页面**：在 DSH 设置里配置仓库、token、私有/公开、存档目录与网络代理。
 - **悬浮按钮**：右下角常驻，一键拉取 / 推送。
 - **技能存档纪律**：向 Agent 注入固定指令，要求自建技能写入指定目录，不要散落在各工作区。
 
@@ -48,6 +48,8 @@ git clone https://github.com/crsm5192/dsh-skills-sync.git C:\dsh-plugins\dsh-ski
 | 仓库设为私有 | 创建仓库时使用私有可见性。 |
 | 允许自动创建 | 仓库不存在时允许「创建仓库」按钮调用 API 创建。 |
 | 注入技能存档纪律 | 向 Agent 注入存档纪律说明。 |
+| 代理模式 | `自动` / `自定义` / `跟随系统` / `不使用代理`，见下节。 |
+| 代理地址 | 仅在「自定义」模式下生效，如 `http://127.0.0.1:7890`。 |
 
 页面上的按钮：
 
@@ -55,6 +57,26 @@ git clone https://github.com/crsm5192/dsh-skills-sync.git C:\dsh-plugins\dsh-ski
 - **测试连接**：验证仓库地址与 token 是否可用，并报告仓库是否存在。
 - **创建仓库**：在 GitHub / Gitee 上创建该仓库。
 - **初始化本地仓库**：对存档目录执行 `git init`、设置 remote、首次提交并推送。
+- **测试代理**：实测当前代理模式能否真的连到 `api.github.com:443`，并给出延迟。
+
+## 网络代理（v1.4+）
+
+GitHub 在部分网络下必须走代理。插件提供四种模式：
+
+| 模式 | 行为 |
+|---|---|
+| `自动`（默认） | 先读环境变量 `HTTPS_PROXY` / `ALL_PROXY`，没有就探测本机常见端口（7890、7897、10809、10808、7891、1080、8889）。 |
+| `自定义` | 只用你填的地址。支持 `http://127.0.0.1:7890`、`127.0.0.1:7890`、裸端口 `7890`、带用户名密码、`socks5://`（仅 git 可用）。 |
+| `跟随系统` | 不干预，交给 git 自己的 `http.proxy` 配置。 |
+| `不使用代理` | 用空值覆盖环境变量与 `.gitconfig`，强制直连。 |
+
+生效范围：
+- **git 操作**：每次调用都带 `-c http.proxy=<地址> -c https.proxy=<地址>`，优先级高于环境变量和 `.gitconfig`，且不会改写你的仓库配置。
+- **仓库 API**：`测试连接`、`创建仓库` 走插件内置的 `proxy.js`（纯 `node:http/https/tls` 实现，零依赖），因此不依赖 Node 的全局 `fetch` 是否支持代理。
+
+> `NODE_USE_ENV_PROXY=1` 在 Node 24 上不会让 `fetch` 走代理（实测），只有启动参数 `--use-env-proxy` 才行；插件不依赖两者，所以任何机器上都能用。
+
+代理设置**保存后立即生效**，不需要重启 DSH。
 
 ### 新机器自动引导（v1.1+）
 
@@ -142,6 +164,9 @@ GitHub 细粒度令牌需要：
 | POST | `/test` | 测试仓库地址与 token |
 | POST | `/create-repo` | 在托管平台创建仓库 |
 | POST | `/init` | 初始化本地仓库并首次推送 |
+| GET | `/proxy` | 读取当前代理模式、生效地址与来源 |
+| POST | `/proxy` | 保存代理模式与地址（立即生效） |
+| POST | `/proxy/test` | 实测代理连通性并返回延迟 |
 | GET | `/update/status` | 检查插件自身是否有新版本（是否为 git 检出、落后几个提交） |
 | POST | `/update` | 对插件自身执行 `fetch` + `merge --ff-only`（有未提交改动时拒绝） |
 
@@ -160,7 +185,8 @@ GitHub 细粒度令牌需要：
 
 - 两台电脑同时改同一文件时，`pull --rebase` 会产生冲突，需要手动处理（`git rebase --continue` 或 `git rebase --abort`）。
 - 自动创建仓库目前支持 GitHub 与 Gitee；其他托管平台需要手动建库。
-- 修改配置后插件会重启，页面需要刷新才能看到新值。
+- 修改配置后插件会重启，页面需要刷新才能看到新值；**代理设置例外**，保存后立即生效。
+- **socks5 代理**只能用于 git（通过 `http.proxy=socks5://…`），插件内置的 API 请求（测试连接、创建仓库）需要 http/https 代理。
 - 「初始化本地仓库」对已存在 `origin` 的目录会改写 remote URL。
 - 引导流程对**已有内容但非 git 仓库**的目录会执行 `git init`；如果该目录里已有同名技能文件，`checkout -B` 可能因"untracked files would be overwritten"中止，此时先手工移走或提交这些文件再重试。
 - **自更新**仅适用于通过克隆源码安装的插件（symlink 或 copy），不适用于从 npm 安装的包。更新后必须重启 DSH 或禁用再启用插件，新代码才会生效。
@@ -175,6 +201,7 @@ dsh-skills-sync/
 ├── package.json        插件清单（dsh.bundle.patch + dsh.client）
 ├── cordis.patch.yml    Loader 行（config 留空，由设置页面写入）
 ├── index.js            Host：git 操作、配置、凭据、系统提示
+├── proxy.js            零依赖代理：CONNECT 隧道、proxyFetch、探测与测试
 ├── client.js           浏览器：悬浮按钮 + 设置页面
 ├── icon.svg            插件图标
 ├── locale/

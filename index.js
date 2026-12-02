@@ -14,6 +14,14 @@ import { promisify } from 'node:util'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  detectProxy,
+  gitProxyConfig,
+  parseProxyUrl,
+  proxyFetch,
+  proxyFromEnv,
+  testProxy,
+} from './proxy.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -43,13 +51,90 @@ function normalizeConfig(raw) {
     discipline: input.discipline !== false,
     autoSync: input.autoSync !== false,
     syncInterval: typeof input.syncInterval === 'number' && input.syncInterval >= 60 ? input.syncInterval : 300, // 默认 5 分钟
+    // ── network proxy ────────────────────────────────────────────────────
+    // mode: 'off'      → force direct, overriding any proxy in env/.gitconfig
+    //       'custom'   → use proxyUrl
+    //       'auto'     → reuse an already-working proxy, else probe local ports
+    //       'inherit'  → leave git to its own configuration, fetch honours env
+    proxyMode: ['off', 'custom', 'auto', 'inherit'].includes(input.proxyMode) ? input.proxyMode : 'auto',
+    proxyUrl: str(input.proxyUrl, ''),
+  }
+}
+
+/**
+ * Decide which proxy to use for one operation.
+ *
+ * `auto` never guesses blindly: it prefers whatever the process environment
+ * already points at, and only probes the well-known local ports when there is
+ * nothing configured. The resolved proxy is cached so a sync cycle does not
+ * re-probe on every git call.
+ */
+function createProxyResolver(getConfig, logger) {
+  let cached
+  let cacheKey
+
+  function key() {
+    const cfg = getConfig()
+    return `${cfg.proxyMode}|${cfg.proxyUrl}`
+  }
+
+  return {
+    invalidate() {
+      cached = undefined
+      cacheKey = undefined
+    },
+    /** @returns {Promise<{proxy: object|undefined, disabled: boolean, source: string}>} */
+    async resolve() {
+      // Capture the key up front: detecting a proxy awaits, and a save that
+      // lands during that await would otherwise store the old result under the
+      // new key, making the new settings silently ignored until a restart.
+      const requestKey = key()
+      if (cacheKey === requestKey && cached !== undefined) return cached
+
+      const cfg = getConfig()
+      let result
+      if (cfg.proxyMode === 'off') {
+        // `null` means "explicitly no proxy" — it becomes an empty -c value.
+        result = { proxy: null, disabled: true, source: 'off' }
+      } else if (cfg.proxyMode === 'custom') {
+        const parsed = parseProxyUrl(cfg.proxyUrl)
+        result = parsed
+          ? { proxy: parsed, disabled: false, source: 'custom' }
+          : { proxy: undefined, disabled: false, source: 'custom-invalid' }
+        if (!parsed && cfg.proxyUrl) {
+          logger.warn(`skills-sync: proxyUrl is not a usable address: ${cfg.proxyUrl}`)
+        }
+      } else if (cfg.proxyMode === 'inherit') {
+        result = { proxy: undefined, disabled: false, source: 'inherit' }
+      } else {
+        // auto
+        const fromEnv = proxyFromEnv()
+        if (fromEnv) {
+          result = { proxy: fromEnv, disabled: false, source: 'env' }
+        } else {
+          const detected = await detectProxy()
+          result = detected
+            ? { proxy: detected, disabled: false, source: 'detected' }
+            : { proxy: undefined, disabled: false, source: 'direct' }
+          if (detected) logger.info(`skills-sync: detected proxy ${detected.url}`)
+        }
+      }
+
+      // Do not cache a result that was computed for an outdated configuration.
+      if (requestKey === key()) {
+        cached = result
+        cacheKey = requestKey
+      }
+      return result
+    },
   }
 }
 
 /** Run one git command in the repository and never throw. */
-async function git(repoPath, args, extraEnv) {
+async function git(repoPath, args, extraEnv, proxyArgs) {
   try {
-    const { stdout, stderr } = await execFileAsync('git', ['-C', repoPath, ...args], {
+    const prefix = proxyArgs && proxyArgs.length > 0 ? proxyArgs : []
+    const { stdout, stderr } = await execFileAsync('git', ['-C', repoPath, ...prefix, ...args], {
       windowsHide: true,
       maxBuffer: 8 * 1024 * 1024,
       env: {
@@ -177,7 +262,7 @@ function stripCredentials(url) {
 }
 
 /** Ask the hosting API whether the repository exists and is reachable. */
-async function probeRepo(parsed, token, username) {
+async function probeRepo(parsed, token, username, proxy) {
   if (!parsed) return { ok: false, reason: '仓库地址格式无法识别' }
   const { host, owner, repo } = parsed
   const apiBase = host.includes('github')
@@ -199,37 +284,44 @@ async function probeRepo(parsed, token, username) {
       : `${apiBase}/projects/${encodeURIComponent(`${owner}/${repo}`)}`
 
   try {
-    const response = await fetch(url, { headers })
+    const response = await proxyFetch(url, { headers, proxy })
     if (response.status === 200) {
-      const data = await response.json()
+      const data = response.json() ?? {}
       return {
         ok: true,
         exists: true,
         private: Boolean(data.private ?? data.visibility === 'private'),
         defaultBranch: data.default_branch ?? data.default_branch ?? 'main',
+        via: proxy ? proxy.url : 'direct',
       }
     }
-    if (response.status === 404) return { ok: true, exists: false }
-    return { ok: false, reason: `HTTP ${response.status}`, status: response.status }
+    if (response.status === 404) return { ok: true, exists: false, via: proxy ? proxy.url : 'direct' }
+    return { ok: false, reason: `HTTP ${response.status}`, status: response.status, via: proxy ? proxy.url : 'direct' }
   } catch (error) {
-    return { ok: false, reason: error instanceof Error ? error.message : String(error) }
+    return {
+      ok: false,
+      reason: proxyErrorMessage(error, proxy),
+      via: proxy ? proxy.url : 'direct',
+      proxyFailed: proxy !== undefined,
+    }
   }
 }
 
 /** Create the repository on the hosting service. */
-async function createRepo(parsed, token, isPrivate, description) {
+async function createRepo(parsed, token, isPrivate, description, proxy) {
   if (!parsed) return { ok: false, reason: '仓库地址格式无法识别' }
   const { host, owner, repo } = parsed
 
   if (host.includes('github')) {
     // The repository owner may be the authenticated user or an organisation.
-    const me = await fetch('https://api.github.com/user', {
+    const me = await proxyFetch('https://api.github.com/user', {
       headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json' },
+      proxy,
     })
     if (!me.ok) return { ok: false, reason: `无法读取账号信息（HTTP ${me.status}）` }
-    const login = (await me.json()).login
+    const login = (me.json() ?? {}).login
     const endpoint = login === owner ? 'https://api.github.com/user/repos' : `https://api.github.com/orgs/${owner}/repos`
-    const response = await fetch(endpoint, {
+    const response = await proxyFetch(endpoint, {
       method: 'POST',
       headers: {
         authorization: `Bearer ${token}`,
@@ -237,17 +329,17 @@ async function createRepo(parsed, token, isPrivate, description) {
         'content-type': 'application/json',
       },
       body: JSON.stringify({ name: repo, private: isPrivate, description }),
+      proxy,
     })
     if (!response.ok) {
-      const text = await response.text()
-      return { ok: false, reason: `HTTP ${response.status}: ${text.slice(0, 300)}` }
+      return { ok: false, reason: `HTTP ${response.status}: ${response.text.slice(0, 300)}` }
     }
-    const data = await response.json()
+    const data = response.json() ?? {}
     return { ok: true, url: data.html_url }
   }
 
   if (host.includes('gitee')) {
-    const response = await fetch(`https://gitee.com/api/v5/user/repos`, {
+    const response = await proxyFetch('https://gitee.com/api/v5/user/repos', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
@@ -257,22 +349,53 @@ async function createRepo(parsed, token, isPrivate, description) {
         description,
         auto_init: false,
       }),
+      proxy,
     })
     if (!response.ok) {
-      const text = await response.text()
-      return { ok: false, reason: `HTTP ${response.status}: ${text.slice(0, 300)}` }
+      return { ok: false, reason: `HTTP ${response.status}: ${response.text.slice(0, 300)}` }
     }
-    const data = await response.json()
+    const data = response.json() ?? {}
     return { ok: true, url: data.html_url }
   }
 
   return { ok: false, reason: `暂不支持自动创建 ${host} 上的仓库` }
 }
 
+/** Turn a network error into a hint the user can act on. */
+function proxyErrorMessage(error, proxy) {
+  const raw = error instanceof Error ? error.message : String(error)
+  const code = error?.cause?.code ?? error?.code ?? ''
+  const detail = code ? `${code}: ${raw}` : raw
+  if (!proxy) {
+    return `${detail}（未使用代理。如果访问 GitHub 需要代理，请在设置中配置代理地址。）`
+  }
+  return `${detail}（已通过代理 ${proxy.url}）`
+}
+
 export function apply(ctx, rawConfig) {
-  const cfg = normalizeConfig(rawConfig)
+  // `cfg` is reassigned after the Settings page saves, so every closure below
+  // sees the new values without a restart.
+  let cfg = normalizeConfig(rawConfig)
   const base = cfg.routePrefix.replace(/\/+$/, '')
   const disposers = []
+  const proxyResolver = createProxyResolver(() => cfg, ctx.logger)
+
+  /** Proxy flags for git; resolved once per operation. */
+  async function gitProxy() {
+    const resolved = await proxyResolver.resolve()
+    return gitProxyConfig(resolved.proxy)
+  }
+
+  /** The proxy object for HTTP calls, or `undefined` for a direct connection. */
+  async function httpProxy() {
+    const resolved = await proxyResolver.resolve()
+    return resolved.proxy ?? undefined
+  }
+
+  /** `git` with the configured proxy flags already applied. */
+  async function runGit(repoPath, args, extraEnv) {
+    return git(repoPath, args, extraEnv, await gitProxy())
+  }
 
   // ── auto-sync task ──────────────────────────────────────────────────────
 
@@ -290,6 +413,10 @@ export function apply(ctx, rawConfig) {
       const token = await readToken()
 
       ctx.logger.info(`skills-sync: starting ${reason} sync at ${new Date().toISOString()}`)
+      const proxyState = await proxyResolver.resolve()
+      ctx.logger.info(
+        `skills-sync: network ${proxyState.disabled ? 'direct (proxy disabled)' : (proxyState.proxy?.url ?? 'direct')} · source=${proxyState.source}`,
+      )
 
       // Make sure the repository exists (creates the directory and initialises
       // git when this is a fresh machine). Without this the first `git fetch`
@@ -315,12 +442,12 @@ export function apply(ctx, rawConfig) {
       // port and rejects. Rewrite it from the configured remote whenever the
       // stored URL disagrees with what we would build now.
       if (cfg.remoteUrl) {
-        const currentUrl = await git(path, ['remote', 'get-url', 'origin'])
+        const currentUrl = await runGit(path, ['remote', 'get-url', 'origin'])
         const intended = token ? authedRemote(cfg.remoteUrl, token, cfg.username) : cfg.remoteUrl
         if (currentUrl.ok && currentUrl.stdout && currentUrl.stdout !== intended) {
           const atCount = (currentUrl.stdout.match(/@/g) ?? []).length
           if (atCount > 1 || parseRemote(currentUrl.stdout)?.host !== parseRemote(intended)?.host) {
-            const fixed = await git(path, ['remote', 'set-url', 'origin', intended])
+            const fixed = await runGit(path, ['remote', 'set-url', 'origin', intended])
             ctx.logger.warn(
               `skills-sync: healed malformed remote URL (${atCount} '@') -> ${stripCredentials(intended)}${fixed.ok ? '' : ` (set-url failed: ${fixed.stderr})`}`,
             )
@@ -329,22 +456,22 @@ export function apply(ctx, rawConfig) {
       }
 
       // Fetch latest from all remotes
-      const fetch = await git(path, ['fetch', '--all', '--prune'])
+      const fetch = await runGit(path, ['fetch', '--all', '--prune'])
       if (!fetch.ok) {
         ctx.logger.warn(`skills-sync: fetch failed: ${fetch.stderr}`)
         return { ok: false, reason: 'fetch', ...fetch }
       }
 
       // Check if we need to pull (only if upstream exists and differs)
-      const upstream = await git(path, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])
+      const upstream = await runGit(path, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])
       if (upstream.ok && upstream.stdout.length > 0) {
-        const diff = await git(path, ['rev-list', '--left-right', '--count', '@{u}...HEAD'])
+        const diff = await runGit(path, ['rev-list', '--left-right', '--count', '@{u}...HEAD'])
         if (diff.ok && diff.stdout) {
           const [behind] = diff.stdout.split(/\s+/).map(Number.parseInt)
 
           // Only pull if there are behind commits (remote has new changes)
           if (behind > 0) {
-            const pull = await git(path, ['pull', '--rebase', '--autostash'])
+            const pull = await runGit(path, ['pull', '--rebase', '--autostash'])
             if (!pull.ok) {
               ctx.logger.warn(`skills-sync: pull failed: ${pull.stderr}`)
               return { ok: false, reason: 'pull', ...pull }
@@ -365,8 +492,8 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  /** Start the periodic sync task */
-  function startSyncTask() {
+  /** Start (or restart) the periodic sync task */
+  function startSyncTask({ immediate = true } = {}) {
     if (syncTaskId) clearInterval(syncTaskId)
 
     syncTaskId = setInterval(() => {
@@ -383,6 +510,8 @@ export function apply(ctx, rawConfig) {
 
     // Do not keep the process alive just for this timer.
     syncTaskId.unref?.()
+
+    if (!immediate) return
 
     void performSync('startup').catch((error) => {
       ctx.logger.warn(`skills-sync: startup sync rejected: ${error instanceof Error ? error.message : String(error)}`)
@@ -428,38 +557,38 @@ export function apply(ctx, rawConfig) {
       steps.push({ step: 'mkdir', ok: false, error: err.message })
     }
     // 2. check if it's a git repo
-    const hasGit = await git(path, ['rev-parse', '--git-dir'])
+    const hasGit = await runGit(path, ['rev-parse', '--git-dir'])
     if (hasGit.ok) {
       // Already a repo. Only touch the remote when it is missing or when a
       // token must be injected: rewriting an identical URL on every sync just
       // churns `.git/config` and produces noise in the diff.
-      const currentUrl = await git(path, ['remote', 'get-url', 'origin'])
+      const currentUrl = await runGit(path, ['remote', 'get-url', 'origin'])
       const authed = token ? authedRemote(cfg.remoteUrl, token, cfg.username) : cfg.remoteUrl
       const missing = !currentUrl.ok
       const needsToken = Boolean(token) && !currentUrl.stdout.includes('@')
       if (missing || needsToken) {
         const setUrl = missing
-          ? await git(path, ['remote', 'add', 'origin', authed])
-          : await git(path, ['remote', 'set-url', 'origin', authed])
+          ? await runGit(path, ['remote', 'add', 'origin', authed])
+          : await runGit(path, ['remote', 'set-url', 'origin', authed])
         steps.push({ step: missing ? 'remote-add' : 'remote-set', ...setUrl })
       }
       return { ok: true, steps, created: false }
     }
     // 3. not a repo: initialize
-    const init = await git(path, ['init', '--initial-branch', cfg.branch])
+    const init = await runGit(path, ['init', '--initial-branch', cfg.branch])
     steps.push({ step: 'init', ...init })
     if (!init.ok) {
       return { ok: false, steps }
     }
     // 4. add remote
     const url = token ? authedRemote(cfg.remoteUrl, token, cfg.username) : cfg.remoteUrl
-    const remoteAdd = await git(path, ['remote', 'add', 'origin', url])
+    const remoteAdd = await runGit(path, ['remote', 'add', 'origin', url])
     steps.push({ step: 'remote-add', ...remoteAdd })
     if (!remoteAdd.ok) {
       return { ok: false, steps }
     }
     // 5. fetch remote branch
-    const fetch = await git(path, ['fetch', 'origin', '--prune'])
+    const fetch = await runGit(path, ['fetch', 'origin', '--prune'])
     steps.push({ step: 'fetch', ...fetch })
     if (!fetch.ok) {
       return { ok: false, steps }
@@ -467,12 +596,12 @@ export function apply(ctx, rawConfig) {
     // 6. point the local branch at the remote one when it exists. A brand-new
     // empty remote has no commit yet: keep the fresh local branch and let the
     // caller push the first commit instead of failing here.
-    const remoteRef = await git(path, ['rev-parse', '--verify', '--quiet', `origin/${cfg.branch}`])
+    const remoteRef = await runGit(path, ['rev-parse', '--verify', '--quiet', `origin/${cfg.branch}`])
     if (!remoteRef.ok || !remoteRef.stdout) {
       steps.push({ step: 'checkout', ok: true, skipped: '远端分支尚不存在' })
       return { ok: true, steps, created: true, empty: true }
     }
-    const checkout = await git(path, ['checkout', '-B', cfg.branch, `origin/${cfg.branch}`])
+    const checkout = await runGit(path, ['checkout', '-B', cfg.branch, `origin/${cfg.branch}`])
     steps.push({ step: 'checkout', ...checkout })
     return { ok: checkout.ok, steps, created: true }
   }
@@ -510,6 +639,7 @@ export function apply(ctx, rawConfig) {
         return
       }
       const state = await readState(repoPath(), cfg.branch)
+      const resolved = await proxyResolver.resolve()
       json(res, 200, {
         ok: true,
         state: {
@@ -521,8 +651,138 @@ export function apply(ctx, rawConfig) {
           nextSyncTime: cfg.autoSync ? new Date(nextSyncTime).toISOString() : null,
           lastSyncAgo: lastSyncTime ? Math.floor((Date.now() - lastSyncTime) / 1000) : null,
           nextSyncIn: cfg.autoSync ? Math.max(0, Math.floor((nextSyncTime - Date.now()) / 1000)) : null,
+          // Network proxy actually in force for this process.
+          proxy: {
+            mode: cfg.proxyMode,
+            effective: resolved.proxy === null ? null : (resolved.proxy?.url ?? null),
+            source: resolved.source,
+            disabled: resolved.disabled,
+          },
         },
       })
+    },
+  }))
+
+  disposers.push(ctx.webServer.register({
+    kind: 'exact',
+    path: `${base}/proxy`,
+    async handler(req, res) {
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        const resolved = await proxyResolver.resolve()
+        json(res, 200, {
+          ok: true,
+          proxy: {
+            mode: cfg.proxyMode,
+            url: cfg.proxyUrl,
+            // Never echo proxy credentials.
+            effective: resolved.proxy === null ? null : (resolved.proxy?.url ?? null),
+            source: resolved.source,
+            disabled: resolved.disabled,
+            tunnelable: resolved.proxy ? resolved.proxy.tunnelable !== false : null,
+            env: proxyFromEnv()?.url ?? null,
+          },
+        })
+        return
+      }
+
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'GET, HEAD, POST' })
+        res.end()
+        return
+      }
+
+      const body = await readBody(req)
+      const mode = ['off', 'custom', 'auto', 'inherit'].includes(body.mode) ? body.mode : cfg.proxyMode
+      const url = typeof body.url === 'string' ? body.url.trim() : cfg.proxyUrl
+
+      if (mode === 'custom') {
+        const parsed = parseProxyUrl(url)
+        if (!parsed) {
+          json(res, 200, {
+            ok: false,
+            reason: '代理地址无法识别。可填 http://127.0.0.1:7890、127.0.0.1:7890 或端口号 7890。',
+          })
+          return
+        }
+      }
+
+      const entry = ctx.fiber?.entry
+      const editor = ctx.get('configEditor')
+      if (entry === undefined || editor === undefined) {
+        json(res, 500, { ok: false, reason: '当前 profile 不支持保存配置' })
+        return
+      }
+
+      const next = { proxyMode: mode, proxyUrl: url }
+      try {
+        await editor.edit(entry, (currentValue) => ({ ...currentValue, ...next }))
+      } catch (error) {
+        json(res, 500, { ok: false, reason: error instanceof Error ? error.message : String(error) })
+        return
+      }
+
+      cfg = normalizeConfig({ ...cfg, ...next })
+      proxyResolver.invalidate()
+      const resolved = await proxyResolver.resolve()
+      json(res, 200, {
+        ok: true,
+        proxy: {
+          mode: cfg.proxyMode,
+          url: cfg.proxyUrl,
+          effective: resolved.proxy === null ? null : (resolved.proxy?.url ?? null),
+          source: resolved.source,
+          disabled: resolved.disabled,
+        },
+      })
+    },
+  }))
+
+  disposers.push(ctx.webServer.register({
+    kind: 'exact',
+    path: `${base}/proxy/test`,
+    async handler(req, res) {
+      if (req.method !== 'POST') {
+        res.writeHead(405, { allow: 'POST' })
+        res.end()
+        return
+      }
+      const body = await readBody(req)
+      const mode = ['off', 'custom', 'auto', 'inherit'].includes(body.mode) ? body.mode : cfg.proxyMode
+      const raw = typeof body.url === 'string' ? body.url.trim() : cfg.proxyUrl
+
+      // `off` → assert the direct connection works, so a user who disables the
+      // proxy learns immediately whether GitHub is reachable without it.
+      if (mode === 'off') {
+        const direct = await proxyFetch('https://api.github.com/rate_limit', { proxy: null, timeoutMs: 8000 })
+          .then((response) => ({ ok: response.ok, status: response.status }))
+          .catch((error) => ({ ok: false, reason: proxyErrorMessage(error, null) }))
+        json(res, 200, { ok: direct.ok, direct, url: null, mode })
+        return
+      }
+
+      let target
+      if (mode === 'inherit') {
+        target = proxyFromEnv()
+        if (!target) {
+          json(res, 200, { ok: false, mode, reason: '环境中没有代理变量（HTTPS_PROXY / ALL_PROXY）', env: null })
+          return
+        }
+      } else if (mode === 'auto') {
+        target = proxyFromEnv() ?? (await detectProxy())
+        if (!target) {
+          json(res, 200, { ok: false, mode, reason: '未探测到可用的本地代理端口', detected: [] })
+          return
+        }
+      } else {
+        target = parseProxyUrl(raw)
+        if (!target) {
+          json(res, 200, { ok: false, mode, reason: '代理地址无法识别' })
+          return
+        }
+      }
+
+      const result = await testProxy(target)
+      json(res, 200, { ...result, mode, proxy: target.url })
     },
   }))
 
@@ -558,14 +818,22 @@ export function apply(ctx, rawConfig) {
         return
       }
 
+      // Inject the token only when the stored URL has none. Re-injecting it on
+      // every pull is what produced the malformed `user:tok@user:tok@host` form
+      // that git rejects as a bad port.
       if (token) {
-        const url = await git(path, ['remote', 'get-url', 'origin'])
-        if (url.ok) {
-          await git(path, ['remote', 'set-url', 'origin', authedRemote(url.stdout, token, cfg.username)])
+        const url = await runGit(path, ['remote', 'get-url', 'origin'])
+        const stored = url.ok ? url.stdout : ''
+        if (stored && !stored.includes('@')) {
+          const healed = await runGit(path, ['remote', 'set-url', 'origin', authedRemote(cfg.remoteUrl, token, cfg.username)])
+          if (!healed.ok) {
+            json(res, 500, { ok: false, step: 'remote', ...healed, state: await readState(path, cfg.branch) })
+            return
+          }
         }
       }
 
-      const fetch = await git(path, ['fetch', '--all', '--prune'])
+      const fetch = await runGit(path, ['fetch', '--all', '--prune'])
       if (!fetch.ok) {
         json(res, 500, { ok: false, step: 'fetch', ...fetch, state: await readState(path, cfg.branch) })
         return
@@ -574,9 +842,9 @@ export function apply(ctx, rawConfig) {
       // `git pull` needs an upstream; a repository bootstrapped from an empty
       // remote has none yet, and a repo with local-only commits may not either.
       // Fall back to an explicit reset onto the remote branch in that case.
-      const upstream = await git(path, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])
+      const upstream = await runGit(path, ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'])
       if (!upstream.ok || !upstream.stdout) {
-        const remoteRef = await git(path, ['rev-parse', '--verify', '--quiet', `origin/${cfg.branch}`])
+        const remoteRef = await runGit(path, ['rev-parse', '--verify', '--quiet', `origin/${cfg.branch}`])
         if (!remoteRef.ok) {
           json(res, 200, {
             ok: true,
@@ -586,14 +854,14 @@ export function apply(ctx, rawConfig) {
           })
           return
         }
-        const set = await git(path, ['branch', '--set-upstream-to', `origin/${cfg.branch}`, cfg.branch])
+        const set = await runGit(path, ['branch', '--set-upstream-to', `origin/${cfg.branch}`, cfg.branch])
         if (!set.ok) {
           json(res, 500, { ok: false, step: 'upstream', ...set, state: await readState(path, cfg.branch) })
           return
         }
       }
 
-      const pull = await git(path, ['pull', '--rebase', '--autostash'])
+      const pull = await runGit(path, ['pull', '--rebase', '--autostash'])
       json(res, pull.ok ? 200 : 500, { ok: pull.ok, step: 'pull', ...pull, state: await readState(path, cfg.branch) })
     },
   }))
@@ -628,18 +896,18 @@ export function apply(ctx, rawConfig) {
         return
       }
 
-      const add = await git(path, ['add', '-A'])
+      const add = await runGit(path, ['add', '-A'])
       if (!add.ok) {
         json(res, 500, { ok: false, step: 'add', ...add, state: await readState(path, cfg.branch) })
         return
       }
 
-      const status = await git(path, ['status', '--porcelain'])
+      const status = await runGit(path, ['status', '--porcelain'])
       const dirty = status.ok ? status.stdout.trim() : ''
       let committed = false
       if (dirty.length > 0) {
         const stamp = new Date().toISOString().replace('T', ' ').slice(0, 19)
-        const commit = await git(path, ['commit', '-m', `chore: sync skills ${stamp}`])
+        const commit = await runGit(path, ['commit', '-m', `chore: sync skills ${stamp}`])
         if (!commit.ok) {
           json(res, 500, { ok: false, step: 'commit', ...commit, state: await readState(path, cfg.branch) })
           return
@@ -649,9 +917,9 @@ export function apply(ctx, rawConfig) {
 
       let push
       if (token && cfg.remoteUrl) {
-        push = await git(path, ['push', authedRemote(cfg.remoteUrl, token, cfg.username), `HEAD:${cfg.branch}`])
+        push = await runGit(path, ['push', authedRemote(cfg.remoteUrl, token, cfg.username), `HEAD:${cfg.branch}`])
       } else {
-        push = await git(path, ['push'])
+        push = await runGit(path, ['push'])
       }
       json(res, push.ok ? 200 : 500, {
         ok: push.ok,
@@ -719,6 +987,8 @@ export function apply(ctx, rawConfig) {
         syncInterval: typeof body.syncInterval === 'number' && body.syncInterval >= 60 
           ? body.syncInterval 
           : cfg.syncInterval,
+        proxyMode: ['off', 'custom', 'auto', 'inherit'].includes(body.proxyMode) ? body.proxyMode : cfg.proxyMode,
+        proxyUrl: typeof body.proxyUrl === 'string' ? body.proxyUrl : cfg.proxyUrl,
       }
 
       // The token goes to the credential store, never into configuration.
@@ -744,7 +1014,21 @@ export function apply(ctx, rawConfig) {
         return
       }
 
-      json(res, 200, { ok: true })
+      // Apply the saved values to this running instance: the config editor only
+      // rewrites the profile file, so without this the new proxy settings would
+      // not take effect until the Host restarts.
+      const before = { interval: cfg.syncInterval, auto: cfg.autoSync }
+      cfg = normalizeConfig({ ...cfg, ...next })
+      proxyResolver.invalidate()
+
+      // The timer captured the old interval when it was created; rebuild it so a
+      // changed interval takes effect immediately.
+      if (before.interval !== cfg.syncInterval || before.auto !== cfg.autoSync) {
+        nextSyncTime = Date.now() + (cfg.syncInterval * 1000)
+        startSyncTask({ immediate: false })
+      }
+
+      json(res, 200, { ok: true, config: cfg })
     },
   }))
 
@@ -771,7 +1055,7 @@ export function apply(ctx, rawConfig) {
         json(res, 200, { ok: false, reason: '未提供访问 token' })
         return
       }
-      const probe = await probeRepo(parsed, token, username)
+      const probe = await probeRepo(parsed, token, username, await httpProxy())
       json(res, 200, { ...probe, parsed })
     },
   }))
@@ -800,7 +1084,7 @@ export function apply(ctx, rawConfig) {
         return
       }
 
-      const result = await createRepo(parsed, token, isPrivate, 'DSH 自建技能存档')
+      const result = await createRepo(parsed, token, isPrivate, 'DSH 自建技能存档', await httpProxy())
       json(res, 200, result)
     },
   }))
@@ -830,9 +1114,9 @@ export function apply(ctx, rawConfig) {
       } catch (error) {
         steps.push({ step: 'mkdir', ok: false, message: error instanceof Error ? error.message : String(error) })
       }
-      const hasGit = await git(path, ['rev-parse', '--git-dir'])
+      const hasGit = await runGit(path, ['rev-parse', '--git-dir'])
       if (!hasGit.ok) {
-        const init = await git(path, ['init', '--initial-branch', branch])
+        const init = await runGit(path, ['init', '--initial-branch', branch])
         steps.push({ step: 'init', ...init })
         if (!init.ok) {
           json(res, 500, { ok: false, steps })
@@ -840,27 +1124,27 @@ export function apply(ctx, rawConfig) {
         }
       }
 
-      const remotes = await git(path, ['remote', 'get-url', 'origin'])
+      const remotes = await runGit(path, ['remote', 'get-url', 'origin'])
       if (remotes.ok) {
-        await git(path, ['remote', 'set-url', 'origin', url])
+        await runGit(path, ['remote', 'set-url', 'origin', url])
         steps.push({ step: 'remote-update', ok: true })
       } else {
-        const add = await git(path, ['remote', 'add', 'origin', url])
+        const add = await runGit(path, ['remote', 'add', 'origin', url])
         steps.push({ step: 'remote-add', ...add })
       }
 
-      const addAll = await git(path, ['add', '-A'])
+      const addAll = await runGit(path, ['add', '-A'])
       steps.push({ step: 'add', ...addAll })
 
-      const status = await git(path, ['status', '--porcelain'])
+      const status = await runGit(path, ['status', '--porcelain'])
       if (status.ok && status.stdout.trim().length > 0) {
-        const commit = await git(path, ['commit', '-m', 'chore: initial skills archive'])
+        const commit = await runGit(path, ['commit', '-m', 'chore: initial skills archive'])
         steps.push({ step: 'commit', ...commit })
       }
 
       const push = token
-        ? await git(path, ['push', '-u', authedRemote(url, token, cfg.username), `HEAD:${branch}`])
-        : await git(path, ['push', '-u', 'origin', `HEAD:${branch}`])
+        ? await runGit(path, ['push', '-u', authedRemote(url, token, cfg.username), `HEAD:${branch}`])
+        : await runGit(path, ['push', '-u', 'origin', `HEAD:${branch}`])
       steps.push({ step: 'push', ...push })
 
       json(res, push.ok ? 200 : 500, { ok: push.ok, steps, state: await readState(path, branch) })
@@ -913,7 +1197,7 @@ export function apply(ctx, rawConfig) {
       }
 
       // Refuse to clobber local edits: the update must be a fast-forward.
-      const dirty = await git(PLUGIN_DIR, ['status', '--porcelain'])
+      const dirty = await runGit(PLUGIN_DIR, ['status', '--porcelain'])
       const uncommitted = dirty.ok ? dirty.stdout.trim() : ''
       if (uncommitted.length > 0) {
         json(res, 200, {
@@ -926,19 +1210,19 @@ export function apply(ctx, rawConfig) {
         return
       }
 
-      const fetch = await git(PLUGIN_DIR, ['fetch', '--prune'])
+      const fetch = await runGit(PLUGIN_DIR, ['fetch', '--prune'])
       if (!fetch.ok) {
         json(res, 500, { ok: false, step: 'fetch', ...fetch, ...status })
         return
       }
 
-      const before = await git(PLUGIN_DIR, ['rev-parse', 'HEAD'])
-      const pull = await git(PLUGIN_DIR, ['merge', '--ff-only', `origin/${status.branch}`])
+      const before = await runGit(PLUGIN_DIR, ['rev-parse', 'HEAD'])
+      const pull = await runGit(PLUGIN_DIR, ['merge', '--ff-only', `origin/${status.branch}`])
       if (!pull.ok) {
         json(res, 500, { ok: false, step: 'merge', ...pull, ...status })
         return
       }
-      const after = await git(PLUGIN_DIR, ['rev-parse', 'HEAD'])
+      const after = await runGit(PLUGIN_DIR, ['rev-parse', 'HEAD'])
       const changed = before.ok && after.ok ? before.stdout !== after.stdout : true
 
       json(res, 200, {
@@ -960,15 +1244,15 @@ export function apply(ctx, rawConfig) {
    * updated in place, and report its version relative to the remote.
    */
   async function updateStatus() {
-    const inside = await git(PLUGIN_DIR, ['rev-parse', '--git-dir'])
+    const inside = await runGit(PLUGIN_DIR, ['rev-parse', '--git-dir'])
     if (!inside.ok) {
       return { git: false, dir: PLUGIN_DIR, version: await pluginVersion() }
     }
-    const branchRef = await git(PLUGIN_DIR, ['rev-parse', '--abbrev-ref', 'HEAD'])
+    const branchRef = await runGit(PLUGIN_DIR, ['rev-parse', '--abbrev-ref', 'HEAD'])
     const branch = branchRef.ok && branchRef.stdout !== 'HEAD' ? branchRef.stdout : 'main'
-    const head = await git(PLUGIN_DIR, ['log', '-1', '--pretty=%h%x20%s'])
-    const remote = await git(PLUGIN_DIR, ['remote', 'get-url', 'origin'])
-    const behind = await git(PLUGIN_DIR, ['rev-list', '--count', `HEAD..origin/${branch}`])
+    const head = await runGit(PLUGIN_DIR, ['log', '-1', '--pretty=%h%x20%s'])
+    const remote = await runGit(PLUGIN_DIR, ['remote', 'get-url', 'origin'])
+    const behind = await runGit(PLUGIN_DIR, ['rev-list', '--count', `HEAD..origin/${branch}`])
     return {
       git: true,
       dir: PLUGIN_DIR,
