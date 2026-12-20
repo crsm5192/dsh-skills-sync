@@ -7,6 +7,7 @@ DeepSeek Harness 技能同步插件：把自建技能归档到一个 git 仓库�
 - **设置页面**：在 DSH 设置里配置仓库、token、私有/公开、存档目录与网络代理。
 - **悬浮按钮**：右下角常驻，一键同步（拉取 → 提交 → 推送）/ 只拉取 / 只推送。
 - **技能存档纪律**：向 Agent 注入固定指令，要求自建技能写入指定目录，不要散落在各工作区。
+- **全局纪律跨机同步（v1.6+）**：当技能仓库中存在 `.global-rules/AGENTS.md` 时，推送前自动收割本机 `~/.dsh/AGENTS.md` 的改动，拉取后自动投送到本机 `~/.dsh/AGENTS.md`、`~/.agents/AGENTS.md` 及已安装的 `~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`。
 
 ---
 
@@ -87,6 +88,7 @@ GitHub 在部分网络下必须走代理。插件提供四种模式：
 3. `git remote add origin <仓库地址>`
 4. `git fetch origin`
 5. `git checkout -B <分支> origin/<分支>`（远端还没有提交时跳过，等首次推送）
+6. 若仓库含 `.global-rules/AGENTS.md`，自动投送至本机 `~/.dsh/AGENTS.md`（覆盖不同旧文件前自动备份至 `~/.agents/.skill-repo-backup/`）并挂载 Git Hooks（v1.6+）
 
 所以全新机器上填好「仓库地址」+「访问令牌」→ 点「拉取」即可，不会再出现
 `fatal: not a git repository (or any of the parent directories): .git`。

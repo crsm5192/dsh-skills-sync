@@ -192,6 +192,116 @@ r = await call('/api/skills-sync/sync', 'POST')
 check('H4 continue 后可正常 sync', r?.ok === true, `ok=${r?.ok} step=${r?.step}`)
 check('H5 远端已收到合并结果', g(['show', 'main:ops-pitfalls/SKILL.md'], REMOTE).includes('line1-MERGED'))
 
+// ═══ I：全局铁律 (`.global-rules/AGENTS.md` ↔ `~/.dsh/AGENTS.md`) 双向同步 ═══
+console.log('\n=== I：电脑 A 改 ~/.dsh/AGENTS.md 点推送 → 全新电脑 B/C 点拉取/同步自动投送且防旧文件反冲 ===')
+
+function mountClient(repoDir, homeDir, prefix) {
+  const clientRoutes = new Map()
+  const clientCtx = {
+    logger: { info() {}, warn() {}, error() {} },
+    webServer: {
+      register: ({ path: p, handler }) => {
+        clientRoutes.set(p, handler)
+        return () => clientRoutes.delete(p)
+      },
+    },
+    get: () => undefined,
+    fiber: { entry: { options: { config: {} } } },
+    effect: (fn) => {
+      const dispose = fn()
+      return () => dispose?.()
+    },
+  }
+  apply(clientCtx, {
+    repoPath: repoDir,
+    userHome: homeDir,
+    remoteUrl: REMOTE,
+    branch: 'main',
+    routePrefix: prefix,
+    autoSync: false,
+    proxyMode: 'off',
+  })
+  return (subPath, method = 'GET', body) =>
+    new Promise((resolve) => {
+      const res = {
+        writeHead() {},
+        end(chunk) {
+          resolve(chunk ? JSON.parse(chunk) : null)
+        },
+      }
+      const req = (async function* () {
+        if (body !== undefined) yield Buffer.from(JSON.stringify(body))
+      })()
+      req.method = method
+      clientRoutes.get(`${prefix}${subPath}`)(req, res).catch((err) => resolve({ ok: false, thrown: String(err) }))
+    })
+}
+
+const ALICE_HOME = path.join(ROOT, 'alice-home')
+const BOB_NEW_HOME = path.join(ROOT, 'bob-new-home')
+const BOB_NEW_REPO = path.join(BOB_NEW_HOME, '.agents', 'skills')
+const CHARLIE_HOME = path.join(ROOT, 'charlie-home')
+const CHARLIE_REPO = path.join(CHARLIE_HOME, '.agents', 'skills')
+
+g(['pull', '--rebase', 'origin', 'main'], ALICE)
+fs.mkdirSync(path.join(ALICE, '.global-rules'), { recursive: true })
+fs.writeFileSync(path.join(ALICE, '.global-rules', 'AGENTS.md'), '# Global Iron Law v1\n')
+fs.writeFileSync(path.join(ALICE, '.global-rules', 'sync_global_rules.py'), '#!/usr/bin/env python3\n')
+
+const callAlice = mountClient(ALICE, ALICE_HOME, '/api/alice-sync')
+r = await callAlice('/push', 'POST')
+check('I1 Alice 首次推送含 .global-rules/AGENTS.md 成功', r?.ok === true && r?.committed === true, `ok=${r?.ok} committed=${r?.committed}`)
+check('I2 Alice 本机 ~/.dsh/AGENTS.md 已同步建立', fs.readFileSync(path.join(ALICE_HOME, '.dsh', 'AGENTS.md'), 'utf8') === '# Global Iron Law v1\n')
+
+// 模拟全新机器 B：预先存在旧版 ~/.dsh/AGENTS.md 且安装了 Claude（未安装 Codex），无本地技能库目录
+fs.mkdirSync(path.join(BOB_NEW_HOME, '.dsh'), { recursive: true })
+fs.writeFileSync(path.join(BOB_NEW_HOME, '.dsh', 'AGENTS.md'), '# Stale old rule on B\n')
+fs.mkdirSync(path.join(BOB_NEW_HOME, '.claude'), { recursive: true })
+
+const callBobNew = mountClient(BOB_NEW_REPO, BOB_NEW_HOME, '/api/bob-new-sync')
+r = await callBobNew('/pull', 'POST')
+check('I3 全新机器 B 点拉取自动引导并拉取成功', r?.ok === true, `ok=${r?.ok} step=${r?.step}`)
+check('I4 B 的 ~/.dsh/AGENTS.md 已更新为 v1', fs.readFileSync(path.join(BOB_NEW_HOME, '.dsh', 'AGENTS.md'), 'utf8') === '# Global Iron Law v1\n')
+check('I5 B 已安装的 ~/.claude/CLAUDE.md 自动投送', fs.readFileSync(path.join(BOB_NEW_HOME, '.claude', 'CLAUDE.md'), 'utf8') === '# Global Iron Law v1\n')
+check('I6 B 未安装的 ~/.codex 不乱建目录', !fs.existsSync(path.join(BOB_NEW_HOME, '.codex')))
+check('I7 B 原有旧文件已自动备份', fs.existsSync(path.join(BOB_NEW_HOME, '.agents', '.skill-repo-backup')))
+check('I8 B 自动挂载 Git post-merge/post-rewrite/post-checkout 钩子',
+  fs.existsSync(path.join(BOB_NEW_REPO, '.git', 'hooks', 'post-merge')) &&
+  fs.existsSync(path.join(BOB_NEW_REPO, '.git', 'hooks', 'post-rewrite')) &&
+  fs.existsSync(path.join(BOB_NEW_REPO, '.git', 'hooks', 'post-checkout')))
+
+// 模拟用户在 Alice 直接手改外层 ~/.dsh/AGENTS.md（含 BOM + CRLF）后只点「推送」
+fs.writeFileSync(
+  path.join(ALICE_HOME, '.dsh', 'AGENTS.md'),
+  Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('# Global Iron Law v2 edited in DSH\r\nRule 2\r\n', 'utf8')]),
+)
+const aliceStateBeforePush = await callAlice('/state', 'GET')
+check('I9 Alice 外层改 ~/.dsh/AGENTS.md 后悬浮球感知未提交 (dirtyCount=1)', aliceStateBeforePush?.state?.dirtyCount === 1, `dirtyCount=${aliceStateBeforePush?.state?.dirtyCount}`)
+
+r = await callAlice('/push', 'POST')
+check('I10 Alice 点推送自动收割进仓库并推上 Git', r?.ok === true && r?.committed === true, `ok=${r?.ok} committed=${r?.committed}`)
+const remoteRuleV2 = g(['show', 'main:.global-rules/AGENTS.md'], REMOTE)
+check('I11 远端收到脱 BOM + LF 归一化的 v2 铁律', remoteRuleV2 === '# Global Iron Law v2 edited in DSH\nRule 2', JSON.stringify(remoteRuleV2))
+
+r = await callBobNew('/pull', 'POST')
+check('I12 B 再点拉取即同步收到 v2 铁律', fs.readFileSync(path.join(BOB_NEW_HOME, '.dsh', 'AGENTS.md'), 'utf8') === '# Global Iron Law v2 edited in DSH\nRule 2\n')
+
+// 模拟全新机器 C 带着旧版 ~/.dsh/AGENTS.md 直接点「一键同步 (/sync)」→ 绝不能拿旧文件反冲远端 v2
+fs.mkdirSync(path.join(CHARLIE_HOME, '.dsh'), { recursive: true })
+fs.writeFileSync(path.join(CHARLIE_HOME, '.dsh', 'AGENTS.md'), '# Ancient rule on Charlie\n')
+const callCharlie = mountClient(CHARLIE_REPO, CHARLIE_HOME, '/api/charlie-sync')
+g(['init', '--initial-branch', 'main'], (() => { fs.mkdirSync(CHARLIE_REPO, { recursive: true }); return CHARLIE_REPO })())
+g(['config', 'user.name', 'charlie'], CHARLIE_REPO)
+g(['config', 'user.email', 'charlie@x'], CHARLIE_REPO)
+g(['remote', 'add', 'origin', REMOTE], CHARLIE_REPO)
+g(['fetch', 'origin'], CHARLIE_REPO)
+g(['checkout', '-B', 'main', 'origin/main'], CHARLIE_REPO)
+r = await callCharlie('/sync', 'POST')
+check('I13 全新机器 C 点一键同步成功且未产生反向覆盖提交', r?.ok === true && r?.committed === false, `ok=${r?.ok} committed=${r?.committed}`)
+check('I14 C 的旧文件未污染远端 v2，且 C 本机已更新为 v2',
+  g(['show', 'main:.global-rules/AGENTS.md'], REMOTE) === '# Global Iron Law v2 edited in DSH\nRule 2' &&
+  fs.readFileSync(path.join(CHARLIE_HOME, '.dsh', 'AGENTS.md'), 'utf8') === '# Global Iron Law v2 edited in DSH\nRule 2\n')
+
 // ═══ 汇总 ═════════════════════════════════════════════════════════════════
 fs.rmSync(ROOT, { recursive: true, force: true })
 const failed = results.filter((x) => !x.pass)

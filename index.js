@@ -8,10 +8,14 @@
  *   3. Keep the git token in the credential store, never in configuration.
  *   4. Contribute a system-prompt section that tells the agent where
  *      self-authored skills must be archived.
+ *   5. Synchronize `<repo>/.global-rules/AGENTS.md` bidirectionally with
+ *      local client global instruction files (`~/.dsh/AGENTS.md`, etc.).
  */
 import { execFile } from 'node:child_process'
+import crypto from 'node:crypto'
 import { promisify } from 'node:util'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
@@ -50,6 +54,8 @@ function normalizeConfig(raw) {
     routePrefix: str(input.routePrefix, '/api/skills-sync'),
     discipline: input.discipline !== false,
     autoSync: input.autoSync !== false,
+    syncGlobalRules: input.syncGlobalRules !== false,
+    userHome: str(input.userHome, ''),
     syncInterval: typeof input.syncInterval === 'number' && input.syncInterval >= 60 ? input.syncInterval : 300, // 默认 5 分钟
     // ── network proxy ────────────────────────────────────────────────────
     // mode: 'off'      → force direct, overriding any proxy in env/.gitconfig
@@ -58,6 +64,280 @@ function normalizeConfig(raw) {
     //       'inherit'  → leave git to its own configuration, fetch honours env
     proxyMode: ['off', 'custom', 'auto', 'inherit'].includes(input.proxyMode) ? input.proxyMode : 'auto',
     proxyUrl: str(input.proxyUrl, ''),
+  }
+}
+
+// ── global rules (`<repo>/.global-rules/AGENTS.md` ↔ `~/.dsh/AGENTS.md`) ──
+
+const GLOBAL_RULES_REL = path.join('.global-rules', 'AGENTS.md')
+const GLOBAL_RULES_SCRIPT_REL = path.join('.global-rules', 'sync_global_rules.py')
+const GLOBAL_RULES_HOOKS = ['post-merge', 'post-rewrite', 'post-checkout']
+const GLOBAL_RULES_HOOK_MARKER = '# Managed by .global-rules/sync_global_rules.py'
+const GLOBAL_RULES_HOOK_BODY = [
+  '#!/bin/sh',
+  GLOBAL_RULES_HOOK_MARKER,
+  'REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0',
+  'SCRIPT="$REPO_ROOT/.global-rules/sync_global_rules.py"',
+  '[ -f "$SCRIPT" ] || exit 0',
+  'if command -v py >/dev/null 2>&1; then',
+  '  py -3 "$SCRIPT" --from-hook >/dev/null 2>&1 || true',
+  'elif command -v python3 >/dev/null 2>&1; then',
+  '  python3 "$SCRIPT" --from-hook >/dev/null 2>&1 || true',
+  'elif command -v python >/dev/null 2>&1; then',
+  '  python "$SCRIPT" --from-hook >/dev/null 2>&1 || true',
+  'fi',
+  'exit 0',
+  '',
+].join('\n')
+
+function normalizeLfBuffer(raw) {
+  let slice = raw
+  if (slice.length >= 3 && slice[0] === 0xef && slice[1] === 0xbb && slice[2] === 0xbf) {
+    slice = slice.subarray(3)
+  }
+  let text = slice.toString('utf8').replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+  if (!text.endsWith('\n')) text += '\n'
+  return Buffer.from(text, 'utf8')
+}
+
+function sha256Upper(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex').toUpperCase()
+}
+
+async function isFile(filePath) {
+  try {
+    return (await fs.stat(filePath)).isFile()
+  } catch {
+    return false
+  }
+}
+
+async function isDir(dirPath) {
+  try {
+    return (await fs.stat(dirPath)).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+async function atomicWriteFile(destPath, data) {
+  await fs.mkdir(path.dirname(destPath), { recursive: true })
+  const tmpPath = path.join(
+    path.dirname(destPath),
+    `.${path.basename(destPath)}.tmp.${process.pid}.${Date.now()}`,
+  )
+  await fs.writeFile(tmpPath, data)
+  await fs.rename(tmpPath, destPath)
+}
+
+function resolveGlobalRulesHome(cfg, effectiveRepoPath) {
+  if (!cfg.syncGlobalRules) return null
+  if (cfg.userHome) return cfg.userHome
+  // Guard throwaway temp repos (e.g. unit/e2e fixtures without `userHome`) from
+  // touching the host user's real `~/.dsh/AGENTS.md`.
+  const tmpRoot = path.resolve(os.tmpdir())
+  const resolvedRepo = path.resolve(effectiveRepoPath)
+  const relToTmp = path.relative(tmpRoot, resolvedRepo)
+  if (relToTmp && !relToTmp.startsWith('..') && !path.isAbsolute(relToTmp)) {
+    return null
+  }
+  return os.homedir()
+}
+
+function globalRulePaths(repoDir, homeDir, customUserHome) {
+  const dshHome = !customUserHome && process.env.DSH_HOME
+    ? process.env.DSH_HOME
+    : path.join(homeDir, '.dsh')
+  const agentsHome = !customUserHome && process.env.DSH_AGENTS_HOME
+    ? process.env.DSH_AGENTS_HOME
+    : path.join(homeDir, '.agents')
+  return {
+    sourceFile: path.join(repoDir, GLOBAL_RULES_REL),
+    hookScript: path.join(repoDir, GLOBAL_RULES_SCRIPT_REL),
+    stateFile: path.join(agentsHome, '.global-rules-sync-state.json'),
+    backupRoot: path.join(agentsHome, '.skill-repo-backup'),
+    dshFile: path.join(dshHome, 'AGENTS.md'),
+    targets: [
+      { client: 'dsh', file: path.join(dshHome, 'AGENTS.md'), alwaysCreateDir: true },
+      { client: 'agents', file: path.join(agentsHome, 'AGENTS.md'), alwaysCreateDir: true },
+      { client: 'claude', file: path.join(homeDir, '.claude', 'CLAUDE.md'), alwaysCreateDir: false },
+      { client: 'codex', file: path.join(homeDir, '.codex', 'AGENTS.md'), alwaysCreateDir: false },
+    ],
+  }
+}
+
+async function readLastSyncedSha(stateFile) {
+  try {
+    const raw = await fs.readFile(stateFile, 'utf8')
+    const parsed = JSON.parse(raw)
+    return typeof parsed?.last_synced_sha256 === 'string' ? parsed.last_synced_sha256 : ''
+  } catch {
+    return ''
+  }
+}
+
+async function saveLastSyncedSha(stateFile, sha, syncedPaths) {
+  const payload = `${JSON.stringify(
+    {
+      last_synced_sha256: sha,
+      updated_at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      targets: syncedPaths,
+    },
+    null,
+    2,
+  )}\n`
+  await atomicWriteFile(stateFile, Buffer.from(payload, 'utf8'))
+}
+
+async function backupRuleFile(backupRoot, filePath, tag) {
+  const now = new Date()
+  const pad = (n) => String(n).padStart(2, '0')
+  const ts = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`
+  const dir = path.join(backupRoot, `global-rules-${ts}`)
+  await fs.mkdir(dir, { recursive: true, mode: 0o700 })
+  const dst = path.join(dir, `${tag}-${path.basename(filePath)}`)
+  await fs.copyFile(filePath, dst)
+  return dst
+}
+
+/**
+ * True only when `~/.dsh/AGENTS.md` was genuinely edited on THIS machine after
+ * the last recorded sync while `<repo>/.global-rules/AGENTS.md` stayed at
+ * `last_synced_sha256`. Prevents a fresh machine's stale `AGENTS.md` (where
+ * `last_synced_sha256` is empty) from clobbering the remote source of truth.
+ */
+async function hasPendingLocalRuleEdit(repoDir, homeDir, customUserHome) {
+  if (!homeDir) return false
+  const paths = globalRulePaths(repoDir, homeDir, customUserHome)
+  if (!(await isFile(paths.sourceFile)) || !(await isFile(paths.dshFile))) return false
+  const lastSha = await readLastSyncedSha(paths.stateFile)
+  if (!lastSha) return false
+  const [srcRaw, dshRaw] = await Promise.all([
+    fs.readFile(paths.sourceFile),
+    fs.readFile(paths.dshFile),
+  ])
+  const srcSha = sha256Upper(normalizeLfBuffer(srcRaw))
+  const dshSha = sha256Upper(normalizeLfBuffer(dshRaw))
+  return srcSha === lastSha && dshSha !== lastSha
+}
+
+async function ensureGlobalRulesGitHooks(repoDir, paths) {
+  if (!(await isFile(paths.hookScript))) return
+  const hooksDir = path.join(repoDir, '.git', 'hooks')
+  if (!(await isDir(path.join(repoDir, '.git')))) return
+  await fs.mkdir(hooksDir, { recursive: true })
+  const hookBuf = Buffer.from(GLOBAL_RULES_HOOK_BODY, 'utf8')
+  for (const hookName of GLOBAL_RULES_HOOKS) {
+    const hp = path.join(hooksDir, hookName)
+    if (await isFile(hp)) {
+      const existing = await fs.readFile(hp, 'utf8').catch(() => '')
+      if (existing.includes(GLOBAL_RULES_HOOK_MARKER)) continue
+      await backupRuleFile(paths.backupRoot, hp, `git-hook-${hookName}`)
+      const merged = `${existing.trimEnd()}\n\n${GLOBAL_RULES_HOOK_BODY.replace(/^#!\/bin\/sh\n/, '')}`
+      await atomicWriteFile(hp, normalizeLfBuffer(Buffer.from(merged, 'utf8')))
+    } else {
+      await atomicWriteFile(hp, hookBuf)
+    }
+    try {
+      await fs.chmod(hp, 0o755)
+    } catch {
+      /* chmod is advisory on Windows */
+    }
+  }
+}
+
+/**
+ * Distribute `<repo>/.global-rules/AGENTS.md` to `~/.dsh/AGENTS.md` and other
+ * installed local AI clients after a pull/rebase/bootstrap.
+ */
+async function distributeGlobalRulesAfterPull(repoDir, homeDir, customUserHome, logger) {
+  if (!homeDir) return { synced: false }
+  try {
+    const paths = globalRulePaths(repoDir, homeDir, customUserHome)
+    if (!(await isFile(paths.sourceFile))) return { synced: false }
+
+    const srcRaw = await fs.readFile(paths.sourceFile)
+    const srcBuf = normalizeLfBuffer(srcRaw)
+    const srcSha = sha256Upper(srcBuf)
+    const lastSha = await readLastSyncedSha(paths.stateFile)
+    const syncedPaths = []
+
+    for (const target of paths.targets) {
+      const parentDir = path.dirname(target.file)
+      if (!target.alwaysCreateDir && !(await isDir(parentDir))) continue
+      if (await isFile(target.file)) {
+        const curRaw = await fs.readFile(target.file)
+        if (Buffer.compare(curRaw, srcBuf) === 0) {
+          syncedPaths.push(target.file)
+          continue
+        }
+        const curSha = sha256Upper(normalizeLfBuffer(curRaw))
+        if (curSha !== srcSha && curSha !== lastSha) {
+          await backupRuleFile(paths.backupRoot, target.file, `${target.client}-before-sync`)
+        }
+      }
+      await atomicWriteFile(target.file, srcBuf)
+      syncedPaths.push(target.file)
+    }
+
+    await ensureGlobalRulesGitHooks(repoDir, paths)
+    await saveLastSyncedSha(paths.stateFile, srcSha, syncedPaths)
+    return { synced: true, sha256: srcSha, targets: syncedPaths }
+  } catch (error) {
+    logger?.warn?.(`skills-sync: global rules distribute failed: ${error instanceof Error ? error.message : String(error)}`)
+    return { synced: false }
+  }
+}
+
+/**
+ * Reconcile local `~/.dsh/AGENTS.md` edits into `<repo>/.global-rules/AGENTS.md`
+ * right before staging/committing on push or one-click sync.
+ */
+async function reconcileGlobalRulesBeforeCommit(repoDir, homeDir, customUserHome, logger) {
+  if (!homeDir) return { harvested: false }
+  try {
+    const paths = globalRulePaths(repoDir, homeDir, customUserHome)
+    if (!(await isFile(paths.sourceFile))) return { harvested: false }
+
+    const lastSha = await readLastSyncedSha(paths.stateFile)
+    if (!lastSha) {
+      // First time `.global-rules/AGENTS.md` was created in this repo before any sync:
+      // distribute to local clients if `~/.dsh/AGENTS.md` is absent so state is seeded.
+      if (!(await isFile(paths.dshFile))) {
+        await distributeGlobalRulesAfterPull(repoDir, homeDir, customUserHome, logger)
+      }
+      return { harvested: false }
+    }
+
+    const srcRaw = await fs.readFile(paths.sourceFile)
+    const srcBuf = normalizeLfBuffer(srcRaw)
+    const srcSha = sha256Upper(srcBuf)
+
+    if (await isFile(paths.dshFile)) {
+      const dshRaw = await fs.readFile(paths.dshFile)
+      const dshBuf = normalizeLfBuffer(dshRaw)
+      const dshSha = sha256Upper(dshBuf)
+
+      if (srcSha === lastSha && dshSha !== lastSha) {
+        // User edited `~/.dsh/AGENTS.md` directly -> harvest into repo source.
+        await backupRuleFile(paths.backupRoot, paths.sourceFile, 'repo-source-before-harvest')
+        await atomicWriteFile(paths.sourceFile, dshBuf)
+        await distributeGlobalRulesAfterPull(repoDir, homeDir, customUserHome, logger)
+        return { harvested: true, sha256: dshSha }
+      }
+
+      if (dshSha === lastSha && srcSha !== lastSha) {
+        // Repo source `.global-rules/AGENTS.md` was edited directly -> refresh local clients too.
+        await distributeGlobalRulesAfterPull(repoDir, homeDir, customUserHome, logger)
+        return { harvested: false, distributedLocalEdit: true, sha256: srcSha }
+      }
+    } else {
+      await distributeGlobalRulesAfterPull(repoDir, homeDir, customUserHome, logger)
+    }
+    return { harvested: false }
+  } catch (error) {
+    logger?.warn?.(`skills-sync: global rules reconcile failed: ${error instanceof Error ? error.message : String(error)}`)
+    return { harvested: false }
   }
 }
 
@@ -157,9 +437,12 @@ async function git(repoPath, args, extraEnv, proxyArgs) {
 }
 
 /** Read the working-tree state the UI needs. */
-async function readState(repoPath, branch) {
+async function readState(repoPath, branch, rulesCtx) {
   const status = await git(repoPath, ['status', '--porcelain'])
   const dirty = status.ok ? status.stdout.split('\n').filter((line) => line.length > 0) : []
+  if (rulesCtx?.homeDir && (await hasPendingLocalRuleEdit(repoPath, rulesCtx.homeDir, rulesCtx.customUserHome))) {
+    dirty.push(' M .global-rules/AGENTS.md (~/.dsh/AGENTS.md)')
+  }
 
   const revParse = await git(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD'])
   const current = revParse.ok ? revParse.stdout : ''
@@ -641,6 +924,8 @@ export function apply(ctx, rawConfig) {
         }
       }
 
+      await distributeGlobalRulesAfterPull(path, rulesHome(path), Boolean(cfg.userHome), ctx.logger)
+
       lastSyncTime = Date.now()
       nextSyncTime = Date.now() + (cfg.syncInterval * 1000)
 
@@ -697,9 +982,17 @@ export function apply(ctx, rawConfig) {
    */
   const repoPath = () => {
     if (cfg.repoPath) return cfg.repoPath
-    const home = process.env.DSH_AGENTS_HOME || `${process.env.USERPROFILE || process.env.HOME || '.'}\\.agents`
-    return `${home}\\skills`
+    const baseHome = cfg.userHome || os.homedir()
+    const agentsHome = (!cfg.userHome && process.env.DSH_AGENTS_HOME) || path.join(baseHome, '.agents')
+    return path.join(agentsHome, 'skills')
   }
+
+  const rulesHome = (effectiveRepo = repoPath()) => resolveGlobalRulesHome(cfg, effectiveRepo)
+  const currentState = (effectiveRepo = repoPath()) =>
+    readState(effectiveRepo, cfg.branch, {
+      homeDir: rulesHome(effectiveRepo),
+      customUserHome: Boolean(cfg.userHome),
+    })
 
   /**
    * Ensure a git repository exists at `path`:
@@ -799,7 +1092,7 @@ export function apply(ctx, rawConfig) {
         res.end()
         return
       }
-      const state = await readState(repoPath(), cfg.branch)
+      const state = await currentState()
       const resolved = await proxyResolver.resolve()
       json(res, 200, {
         ok: true,
@@ -967,7 +1260,7 @@ export function apply(ctx, rawConfig) {
       if (cfg.remoteUrl) {
         const ensured = await ensureRepo(path, cfg, token)
         if (!ensured.ok) {
-          json(res, 500, { ok: false, step: 'bootstrap', steps: ensured.steps, state: await readState(path, cfg.branch) })
+          json(res, 500, { ok: false, step: 'bootstrap', steps: ensured.steps, state: await currentState(path) })
           return
         }
       } else {
@@ -976,7 +1269,7 @@ export function apply(ctx, rawConfig) {
         } catch {
           /* ignore */
         }
-        json(res, 400, { ok: false, step: 'config', reason: '尚未配置远程仓库地址', state: await readState(path, cfg.branch) })
+        json(res, 400, { ok: false, step: 'config', reason: '尚未配置远程仓库地址', state: await currentState(path) })
         return
       }
 
@@ -989,7 +1282,7 @@ export function apply(ctx, rawConfig) {
         if (stored && !stored.includes('@')) {
           const healed = await runGit(path, ['remote', 'set-url', 'origin', authedRemote(cfg.remoteUrl, token, cfg.username)])
           if (!healed.ok) {
-            json(res, 500, { ok: false, step: 'remote', ...healed, state: await readState(path, cfg.branch) })
+            json(res, 500, { ok: false, step: 'remote', ...healed, state: await currentState(path) })
             return
           }
         }
@@ -997,7 +1290,7 @@ export function apply(ctx, rawConfig) {
 
       const fetch = await runGit(path, ['fetch', '--all', '--prune'])
       if (!fetch.ok) {
-        json(res, 500, { ok: false, step: 'fetch', ...fetch, state: await readState(path, cfg.branch) })
+        json(res, 500, { ok: false, step: 'fetch', ...fetch, state: await currentState(path) })
         return
       }
 
@@ -1012,13 +1305,13 @@ export function apply(ctx, rawConfig) {
             ok: true,
             step: 'pull',
             message: '远端仓库还没有提交，无需拉取',
-            state: await readState(path, cfg.branch),
+            state: await currentState(path),
           })
           return
         }
         const set = await runGit(path, ['branch', '--set-upstream-to', `origin/${cfg.branch}`, cfg.branch])
         if (!set.ok) {
-          json(res, 500, { ok: false, step: 'upstream', ...set, state: await readState(path, cfg.branch) })
+          json(res, 500, { ok: false, step: 'upstream', ...set, state: await currentState(path) })
           return
         }
       }
@@ -1035,12 +1328,15 @@ export function apply(ctx, rawConfig) {
             reasons: hazards.reasons,
             unmerged: hazards.unmerged,
             ...pull,
-            state: await readState(path, cfg.branch),
+            state: await currentState(path),
           })
           return
         }
       }
-      json(res, pull.ok ? 200 : 500, { ok: pull.ok, step: 'pull', ...pull, state: await readState(path, cfg.branch) })
+      if (pull.ok) {
+        await distributeGlobalRulesAfterPull(path, rulesHome(path), Boolean(cfg.userHome), ctx.logger)
+      }
+      json(res, pull.ok ? 200 : 500, { ok: pull.ok, step: 'pull', ...pull, state: await currentState(path) })
       })
     },
   }))
@@ -1063,7 +1359,7 @@ export function apply(ctx, rawConfig) {
       if (cfg.remoteUrl) {
         const ensured = await ensureRepo(path, cfg, token)
         if (!ensured.ok) {
-          json(res, 500, { ok: false, step: 'bootstrap', steps: ensured.steps, state: await readState(path, cfg.branch) })
+          json(res, 500, { ok: false, step: 'bootstrap', steps: ensured.steps, state: await currentState(path) })
           return
         }
       } else {
@@ -1072,7 +1368,7 @@ export function apply(ctx, rawConfig) {
         } catch {
           /* ignore */
         }
-        json(res, 400, { ok: false, step: 'config', reason: '尚未配置远程仓库地址', state: await readState(path, cfg.branch) })
+        json(res, 400, { ok: false, step: 'config', reason: '尚未配置远程仓库地址', state: await currentState(path) })
         return
       }
 
@@ -1087,14 +1383,16 @@ export function apply(ctx, rawConfig) {
           reasons: hazards.reasons,
           unmerged: hazards.unmerged,
           markers: hazards.markers,
-          state: await readState(path, cfg.branch),
+          state: await currentState(path),
         })
         return
       }
 
+      await reconcileGlobalRulesBeforeCommit(path, rulesHome(path), Boolean(cfg.userHome), ctx.logger)
+
       const add = await runGit(path, ['add', '-A'])
       if (!add.ok) {
-        json(res, 500, { ok: false, step: 'add', ...add, state: await readState(path, cfg.branch) })
+        json(res, 500, { ok: false, step: 'add', ...add, state: await currentState(path) })
         return
       }
 
@@ -1105,7 +1403,7 @@ export function apply(ctx, rawConfig) {
         const stamp = formatLocalStamp(new Date())
         const commit = await runGit(path, ['commit', '-m', `chore: sync skills ${stamp}`])
         if (!commit.ok) {
-          json(res, 500, { ok: false, step: 'commit', ...commit, state: await readState(path, cfg.branch) })
+          json(res, 500, { ok: false, step: 'commit', ...commit, state: await currentState(path) })
           return
         }
         committed = true
@@ -1122,7 +1420,7 @@ export function apply(ctx, rawConfig) {
         step: 'push',
         committed,
         ...push,
-        state: await readState(path, cfg.branch),
+        state: await currentState(path),
       })
       })
     },
@@ -1187,6 +1485,8 @@ export function apply(ctx, rawConfig) {
         if (!fetch.ok) {
           return { status: 500, payload: { ok: false, step: 'fetch', ...fetch } }
         }
+
+        await reconcileGlobalRulesBeforeCommit(path, rulesHome(path), Boolean(cfg.userHome), ctx.logger)
 
         // Pull with an explicit stash instead of --autostash: a stash-pop
         // conflict must be visible as its own step, not hidden inside a pull
@@ -1268,6 +1568,8 @@ export function apply(ctx, rawConfig) {
           }
         }
 
+        await distributeGlobalRulesAfterPull(path, rulesHome(path), Boolean(cfg.userHome), ctx.logger)
+
         const add = await runGit(path, ['add', '-A'])
         steps.push({ step: 'add', ok: add.ok })
         if (!add.ok) {
@@ -1315,7 +1617,7 @@ export function apply(ctx, rawConfig) {
             pushed,
             pulled: stashed || aheadCount === 0,
             steps,
-            state: await readState(path, cfg.branch),
+            state: await currentState(path),
           },
         }
       })
@@ -1325,14 +1627,14 @@ export function apply(ctx, rawConfig) {
           ok: false,
           busy: true,
           reason: result.reason,
-          state: await readState(repoPath(), cfg.branch),
+          state: await currentState(),
         })
         return
       }
 
       json(res, result.status ?? 500, {
         ...result.payload,
-        state: result.payload?.state ?? (await readState(repoPath(), cfg.branch)),
+        state: result.payload?.state ?? (await currentState()),
       })
     },
   }))
@@ -1786,7 +2088,7 @@ export function apply(ctx, rawConfig) {
         `自建技能（SKILL.md 及其 references/、scripts/、assets/）一律创建并保存在 \`${target}\` 下，不要散落在各工作区。`,
         '',
         '规则：',
-        `- 新建技能时直接写入 \`${target}\\<kebab-case-name>\\SKILL.md\`，frontmatter 必须含 name 与 description。`,
+        `- 新建技能时直接写入 \`${path.join(target, '<kebab-case-name>', 'SKILL.md')}\`，frontmatter 必须含 name 与 description。`,
         '- 修改已有技能时编辑同一目录下的文件，不要复制到工作区另建副本。',
         '- 若发现工作区内存在技能的游离副本（例如 <workspace>/skills/），提示用户迁入上述目录，不要就地继续修改。',
         '- 需要跨机同步时由用户通过「技能同步」界面执行拉取或推送，不要自行改写 git 远程地址。',
